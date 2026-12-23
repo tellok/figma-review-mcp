@@ -34,3 +34,10 @@ test('resolve latest before every lookup and pin pages', async t=>{
     assert.deepEqual(reads,['2','3','3']);
     assert.equal((await call('2',2,'figma_compare_result')).snapshots[1].version,'2');
 });
+
+test('gateway schemas can be flattened without losing argument types', async () => {
+    process.env.SNAPSHOT_SOCKET='/ipc/snapshot.sock';
+    const {snapshotTools}=await import('./dist/src/snapshots.js?schema');
+    assert.equal(snapshotTools.length,8);
+    assert.ok(!JSON.stringify(snapshotTools).includes('"$ref"'));
+});

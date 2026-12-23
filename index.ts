@@ -51,7 +51,7 @@ const catalog = [
   ...Object.entries(routes).map(([name, [, description, schema]]) => ({
     name,
     description,
-    inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3" }),
+    inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3", $refStrategy: "none" }),
   })),
   ...snapshotTools,
 ];

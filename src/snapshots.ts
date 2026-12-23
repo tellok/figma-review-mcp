@@ -105,7 +105,7 @@ export const snapshotTools = process.env.SNAPSHOT_SOCKET
   ? Object.entries(definitions).map(([name, [description, schema]]) => ({
       name,
       description,
-      inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3" }),
+      inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3", $refStrategy: "none" }),
     }))
   : [];
 
