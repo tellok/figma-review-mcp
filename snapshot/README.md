@@ -1,0 +1,49 @@
+# Disk-backed Figma version comparison
+
+The review service uses a single worker. It downloads a pinned version from api.figma.com in 128 KiB blocks, decodes gzip incrementally, and saves each immutable response as file.json. A Go scanner reads that file with encoding/json/jsontext and streams compact rows to the Python SQLite writer. Each row retains the node ID, parent, preorder interval, name, type, child IDs in order, a SHA-256 digest and the offsets of the two byte ranges around the children array. It does not store a second copy of the node properties. Memory depends on the largest individual value, depth, child list and SQLite caches.
+
+The scanner hashes each node's own fields plus its ordered child IDs. SQL matches nodes by stable ID, checks parent IDs and selects candidate differences in each requested subtree. For candidate modifications, the reader seeks to the two ranges, inserts the child IDs and compares normalized attributes. This ignores changes in wire formatting and object key order. Direct node reads use the same offsets. Legacy v4 rows are readable, but mixing old and new indexes requires additional normalization work. Never edit a cached raw file in place because it would invalidate offsets. Full snapshots never cross the MCP gateway during comparison.
+
+## Install
+
+Build on a machine of the target architecture, then transfer the images with docker save and docker load. From the repository root run
+
+```sh
+docker build -t local/figma-review-mcp:1 .
+docker build -t local/figma-review-worker:1 snapshot
+docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1 python -m unittest test_engine
+```
+
+Place compose.yaml on a persistent, private data volume. Run these commands in its directory on the target.
+
+```sh
+mkdir -p data ipc
+chmod 700 data ipc
+docker compose up -d --no-build
+```
+
+Use a dedicated cache directory. Only the worker needs access to the data volume. Mount the absolute ipc directory read-only at /ipc in the MCP server container and set SNAPSHOT_SOCKET=/ipc/snapshot.sock and FIGMA_API_KEY. Both containers must use the same UID. The socket is trusted and carries the API token. Do not publish it or expose either container via a public HTTP port. Use a gateway tool allowlist and restrict callers to a single trust domain per credential. Cache access follows the credential namespace and does not recheck upstream permissions on every hit. Purge cached files if access is revoked.
+
+The default worker has a two-CPU quota and a 256 MiB memory limit including reclaimable filesystem cache. Before downloading, the worker evicts least recently accessed cache groups across files until 3 GiB is free. It removes dependent comparison results with an evicted version and protects both requested versions, active streams and valid tickets. If space remains insufficient the download is declined. A single uncompressed snapshot is limited to 768 MiB. Idle versions and results expire after seven days. Failed or interrupted jobs can be resubmitted with the original arguments. Completed snapshots and results survive restarts. A cold comparison can take minutes. Upstream rate limits apply.
+
+## Tools
+
+* figma_compare_versions takes fileKey, fromVersion and toVersion as strings. Use a decimal fromVersion and toVersion="latest" for current changes. The MCP adapter checks Figma version history live before cache access, returning resolvedToVersion, resolvedCreatedAt and checkedAt. A failed check returns an error without cached changes. Only saved versions are covered. Numeric endpoints still select a fixed historical pair. Optional nodeIds selects up to 32 subtree roots. Omit it for the whole document. Set paths=true to request vector geometry. This creates a separate cache.
+* Poll figma_compare_result every 20–30 seconds with the same scope and fromVersion. For latest, pin the returned numeric resolvedToVersion as toVersion for polling and all pages. Passing latest again triggers a fresh check and a nonzero offset requires a numeric target. Retry the submission after busy or not_found. Respect retryAfter on HTTP 429. A jobId alone cannot fetch results. Require state=ready and complete=true. Check both snapshots and coverage counts, then pass nextOffset as offset until null. Limit defaults to 10, maximum 50.
+* figma_prepare_snapshot takes fileKey and version, with optional paths. Repeat to poll or use figma_get_snapshot_info for a cached version.
+* figma_read_nodes uses those arguments plus nodeIds. Large values are summarized. Use smaller batches on reduce_batch.
+* figma_download_snapshot issues a bearer ticket for a cached version for 900 seconds. Never log or share it. Stream GET /snapshot with the Authorization Bearer header over the private Unix socket. Remote callers can use an authenticated SSH stream or repeat the MCP call with ticket and offset to read 48 KiB base64 chunks until eof. Verify byte count and SHA-256. The ticket expires on worker restart.
+
+The comparison covers the document tree returned by the REST API, including hidden nodes and child ordering. It excludes file metadata, external library definitions and comments. Changes are net changes between snapshots. A parent order change and a child insertion can both appear. Group related rows when reporting. Large field values have previews and digests. Optional paths can be expensive. With snapshot mode enabled, legacy get-file and get-file-nodes responses above 6 MiB are rejected.
+
+## Incremental indexes and optional precomputation
+
+Every new REST snapshot still requires a full download and scan. With an unchanged node tree, the worker hard-links a full SQLite checkpoint inside the same file, credentials and geometry namespace. A small delta.db stores overrides and byte-offset runs. It compares two snapshots sharing that checkpoint by reading the union of overridden positions. It never chains deltas. Removing an older snapshot does not invalidate the linked checkpoint. Do not edit linked indexes in place. Structural changes, large patches, unsupported hard links or older formats trigger a new full index. Existing full snapshots remain readable.
+
+Optionally schedule a single check using a host timer with a non-overlapping lock. Pipe only the file owner's Figma token on stdin to the running worker with a command such as
+
+```sh
+docker exec -i figma-snapshot-worker python /app/prewarm.py FILE_KEY PAGE_ID_1 PAGE_ID_2
+```
+
+This polls the latest 30 versions. It queues the newest pair and, when available and different, the latest saved version before that Shanghai calendar day against the newest. It warms the full document and the combined optional page scope without vector geometry. It records a successful version signature and avoids touching unchanged snapshots. After idle expiry the first manual request can rebuild an evicted result. The timer does not send notifications or change the client's comparison baseline.

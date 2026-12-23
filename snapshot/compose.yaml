@@ -1,0 +1,15 @@
+name: figma-snapshots
+services:
+  worker:
+    image: local/figma-review-worker:1
+    pull_policy: never
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 2
+    pids_limit: 48
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    volumes:
+      - ./ipc:/ipc
+      - ./data:/cache

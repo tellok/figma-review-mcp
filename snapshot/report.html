@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'"
+  />
+  <title>设计对照 · Figma Review</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f3f5f8;
+      color: #172845;
+      font:
+        14px/1.6 system-ui,
+        sans-serif;
+    }
+    main {
+      max-width: 1500px;
+      margin: auto;
+      padding: 30px 4%;
+    }
+    small,
+    aside {
+      color: #5f7085;
+    }
+    h1 {
+      font-size: 26px;
+      margin: 4px 0;
+    }
+    strong {
+      color: #17695c;
+      letter-spacing: 2px;
+      font-size: 12px;
+    }
+    nav,
+    .head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    nav {
+      margin: 22px 0 14px;
+    }
+    button,
+    input {
+      font: inherit;
+      color: inherit;
+      padding: 7px 14px;
+      border: 1px solid #dfe5ec;
+      border-radius: 9px;
+      background: white;
+      cursor: pointer;
+    }
+    button.active {
+      background: #162e4a;
+      color: white;
+    }
+    label {
+      margin-left: auto;
+      cursor: pointer;
+    }
+    section {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    article,
+    details {
+      background: white;
+      border: 1px solid #e1e6ed;
+      border-radius: 15px;
+      padding: 18px;
+      min-width: 0;
+    }
+    a {
+      color: #13675f;
+      text-decoration: none;
+    }
+    article small {
+      display: block;
+      margin-bottom: 14px;
+    }
+    .frame {
+      position: relative;
+      overflow: hidden;
+      background: #f8f9fb;
+      border-radius: 8px;
+    }
+    img {
+      width: 100%;
+      display: block;
+    }
+    .mark {
+      position: absolute;
+      border: 1.5px dashed var(--c);
+      background: color-mix(in srgb, var(--c) 5%, transparent);
+      border-radius: 4px;
+      min-height: 3px;
+      min-width: 3px;
+    }
+    .selected {
+      border: 3px solid var(--c);
+      background: color-mix(in srgb, var(--c) 16%, transparent);
+      z-index: 3;
+    }
+    .hidden .mark {
+      display: none;
+    }
+    details {
+      margin: 14px 0;
+    }
+    summary {
+      font-weight: 600;
+      cursor: pointer;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 12px;
+      max-height: 250px;
+      overflow: auto;
+    }
+    .list {
+      max-height: 410px;
+      overflow: auto;
+      border-radius: 12px;
+    }
+    .list button {
+      display: grid;
+      grid-template-columns: 18% 1fr 1fr;
+      gap: 12px;
+      text-align: left;
+      width: 100%;
+      border-radius: 0;
+      border: none;
+      border-bottom: 1px solid #ebeff2;
+      padding: 12px;
+    }
+    .list button:hover,
+    .list .current {
+      background: #e7f2f2;
+    }
+    span {
+      overflow-wrap: anywhere;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+    }
+    aside {
+      margin-top: 12px;
+    }
+    .head {
+      justify-content: space-between;
+    }
+    .head input {
+      width: 210px;
+    }
+    h3 {
+      font-size: 16px;
+    }
+    @media (max-width: 730px) {
+      main {
+        padding: 18px 12px;
+      }
+      section {
+        grid-template-columns: 1fr;
+      }
+      article {
+        padding: 12px;
+      }
+      label {
+        margin: 0;
+      }
+      .list button {
+        font-size: 12px;
+      }
+      h1 {
+        font-size: 22px;
+      }
+    }
+    #choices {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 15px;
+    }
+    #choices:empty {
+      display: none;
+    }
+    #choices button {
+      font-size: 13px;
+      padding: 4px 12px;
+    }
+    #choices .active {
+      background: #146d60;
+    }
+    .mark {
+      background: transparent;
+    }
+    .mark.selected {
+      background: transparent;
+    }
+    .frame {
+      background: white;
+    }
+  </style>
+  <main>
+    <strong>FIGMA REVIEW　/　设计走查</strong>
+    <h1 id="title"></h1>
+    <small id="note"></small>
+    <nav id="filters"></nav>
+    <div id="choices"></div>
+    <section id="panels"></section>
+    <aside id="info"></aside>
+    <details>
+      <summary id="summary"></summary>
+      <pre id="fields"></pre>
+    </details>
+    <div class="head">
+      <h3 id="count"></h3>
+      <input id="search" type="search" placeholder="搜索图层名称或 ID" />
+    </div>
+    <div class="list" id="rows"></div>
+  </main>
+  <script id="model" type="application/json">
+    __DATA__
+  </script>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      d = JSON.parse($("model").textContent),
+      same = d.sides[0].version === d.sides[1].version;
+    const types = {
+      all: ["全部", "#253e62"],
+      added: ["新增", "#008667"],
+      removed: ["删除", "#e04747"],
+      moved: ["移动", "#bc7000"],
+      style: ["样式 / 尺寸", "#7852c6"],
+      text: ["文案", "#236bcc"],
+      structure: ["结构", "#65778c"],
+    };
+    let filter = "all",
+      pick = null,
+      stateId = null,
+      tickerId = null;
+    function variants(label, items, update) {
+      el($("choices"), "small", label);
+      const group = el($("choices"), "div");
+      for (const choice of items) {
+        let b = el(group, "button", choice.label);
+        if (!choice.id) b.className = "active";
+        b.onclick = () => {
+          group.querySelectorAll("button").forEach((x) => (x.className = ""));
+          b.className = "active";
+          update(choice.id);
+          draw();
+        };
+      }
+    }
+    if (d.variants?.states)
+      variants(
+        "方案 B 状态",
+        [{ label: "原图" }, ...d.variants.states],
+        (x) => (stateId = x),
+      );
+    if (d.variants?.ticker)
+      variants(
+        "标题轮播",
+        [{ label: "原图" }, ...d.variants.ticker.items],
+        (x) => (tickerId = x),
+      );
+
+    function el(parent, type, text, cls) {
+      let e = document.createElement(type);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      parent.append(e);
+      return e;
+    }
+    function badge(parent, k) {
+      el(parent, "i", null, "dot").style.background = types[k][1];
+    }
+    function label(x) {
+      return x?.text?.preview || x?.text || x?.name || "—";
+    }
+    $("title").textContent = same ? "同稿方案对照" : "历史保存点对照";
+    $("note").textContent =
+      (d.roots && d.roots[0] !== d.roots[1]
+        ? "不同 ID 按类型、文字或名称和顺序推断配对，需人工复核。"
+        : "按节点 ID 追踪。") +
+      (same
+        ? "两套方案同时存在，不能据此确定修改日期。"
+        : "展示两个保存点之间的净变化。") +
+      " 覆盖 " +
+      d.coverage.join(" / ") +
+      " 个节点。";
+    for (const [k, [name]] of Object.entries(types)) {
+      let b = el($("filters"), "button");
+      badge(b, k);
+      el(
+        b,
+        "span",
+        name +
+          " " +
+          d.changes.filter((x) => k === "all" || x.tags.includes(k)).length,
+      );
+      b.dataset.k = k;
+      b.onclick = () => {
+        filter = k;
+        pick = null;
+        draw();
+      };
+    }
+    let toggle = el($("filters"), "label"),
+      check = el(toggle, "input");
+    check.type = "checkbox";
+    check.checked = true;
+    el(toggle, "span", " 显示标注");
+    check.onchange = () =>
+      $("panels").classList.toggle("hidden", !check.checked);
+    $("search").oninput = () => {
+      pick = null;
+      draw();
+    };
+    function draw() {
+      document
+        .querySelectorAll("nav button")
+        .forEach((b) => b.classList.toggle("active", b.dataset.k === filter));
+      let list = d.changes.filter(
+        (x) =>
+          (filter === "all" || x.tags.includes(filter)) &&
+          [x.id, x.fromId, x.toId, label(x.before), label(x.after)]
+            .join(" ")
+            .toLowerCase()
+            .includes($("search").value.toLowerCase()),
+      );
+      pick = pick || list[0];
+      $("panels").replaceChildren();
+      d.sides.forEach((s, i) => {
+        let card = el($("panels"), "article"),
+          nid = (i && stateId) || d.roots?.[i] || pick?.id,
+          m = s.meta[nid],
+          b = m?.box || {},
+          url = s.images[nid];
+        let link = el(
+          card,
+          "a",
+          (same ? ["方案 A", "方案 B"] : ["修改前", "修改后"])[i] +
+            "　" +
+            (nid || "") +
+            " ↗",
+        );
+        if (nid)
+          link.href =
+            "https://www.figma.com/design/" +
+            encodeURIComponent(d.key) +
+            "/?node-id=" +
+            encodeURIComponent(nid) +
+            "&version-id=" +
+            encodeURIComponent(s.version);
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        el(
+          card,
+          "small",
+          new Date(s.date).toLocaleString("zh-CN", {
+            timeZone: "Asia/Shanghai",
+            hour12: false,
+          }) +
+            " 北京时间　·　" +
+            s.version +
+            (b.width ? "　·　" + b.width + " × " + b.height : ""),
+        );
+        let f = el(card, "div", null, "frame");
+        if (!url) {
+          el(f, "p", label(i ? pick?.after : pick?.before) + " · 无渲染图");
+          return;
+        }
+        el(f, "img").src = "data:image/png;base64," + url;
+        if (i && tickerId && s.images[tickerId]) {
+          const anchor = d.variants.ticker.box,
+            ref = s.meta[d.roots[1]].box,
+            layer = el(f, "div");
+          Object.assign(layer.style, {
+            position: "absolute",
+            background: "white",
+            top: ((anchor.y - ref.y) * 100) / ref.height + "%",
+            left: ((anchor.x - ref.x) * 100) / ref.width + "%",
+            width: (anchor.width * 100) / ref.width + "%",
+            height: (anchor.height * 100) / ref.height + "%",
+          });
+          const img = el(layer, "img");
+          img.src = "data:image/png;base64," + s.images[tickerId];
+          img.style.width =
+            (s.meta[tickerId].box.width * 100) / anchor.width + "%";
+        }
+        if (i && (stateId || tickerId)) return;
+        for (let x of d.roots ? list : pick ? [pick] : []) {
+          if (
+            d.roots &&
+            list.length > 12 &&
+            x !== pick &&
+            ((i ? x.after : x.before)?.type !== "TEXT" ||
+              (filter === "all" && x.change === "modified"))
+          )
+            continue;
+          let box =
+            x.boxes?.[i] || (!d.roots ? [0, 0, b.width, b.height] : null);
+          if (!box || !b.width || !b.height) continue;
+          let [l, t, w, h] = box,
+            mark = el(f, "div", null, "mark" + (x === pick ? " selected" : ""));
+          mark.title = label(i ? x.after : x.before);
+          mark.style.setProperty(
+            "--c",
+            types[filter === "all" ? x.tags[0] : filter][1],
+          );
+          Object.assign(mark.style, {
+            left: (l / b.width) * 100 + "%",
+            top: (t / b.height) * 100 + "%",
+            width: (w / b.width) * 100 + "%",
+            height: (h / b.height) * 100 + "%",
+          });
+          mark.onclick = () => {
+            pick = x;
+            draw();
+          };
+        }
+      });
+      $("summary").textContent = pick
+        ? "查看属性　" +
+          (pick.fromId || pick.id) +
+          " → " +
+          (pick.toId || pick.id) +
+          "　" +
+          pick.tags.map((k) => types[k][0]).join(" · ")
+        : "没有匹配的变化";
+      $("fields").textContent = pick ? JSON.stringify(pick, null, 2) : "";
+      $("info").textContent =
+        (d.roots
+          ? "原稿按各自宽度缩放。密集标注仅展示重点文字，点选明细可定位任意图层。"
+          : "选择下方记录查看对应图层，移动距离请展开属性。") +
+        (stateId || tickerId
+          ? " 当前为原稿变体演示，右侧暂停标注，明细仍按原节点计算。"
+          : " 同一图层可属于多个分类。") +
+        (d.total > d.changes.length
+          ? "预览只列前 " + d.changes.length + " 项，请分页获取全部明细。"
+          : "");
+      $("count").textContent = "变更明细　" + list.length + " / " + d.total;
+      $("rows").replaceChildren();
+      for (let x of list) {
+        let row = el($("rows"), "button", null, x === pick ? "current" : ""),
+          tag = el(row, "span");
+        badge(tag, x.tags[0]);
+        el(tag, "span", x.tags.map((k) => types[k][0]).join(" · "));
+        el(row, "span", label(x.before));
+        el(row, "span", label(x.after));
+        row.onclick = () => {
+          pick = x;
+          draw();
+        };
+      }
+    }
+    draw();
+  </script>
+</html>
