@@ -22,3 +22,7 @@ Use decimal **strings** for versions. For current comparisons, use `toVersion: "
 Use a dedicated empty cache for each run. The OP-specific harness reads a credential from the existing gateway secret store. Pass worker image, adapter image, file key and two pinned versions to ops/bench.sh with ops/bench.mjs on standard input. It records end-to-end processing, 20 warm reads and separate process high-water marks. Compare result.json from both IPC directories before switching the gateway. Keep private fixtures out of git.
 
 For a repeatable CPU test, mount the immutable snapshot cache read-only at /cache, an empty writable directory at /bench and ops/measure.py at /app/measure.py in a network-disabled worker container. Set SQLITE_TMPDIR=/bench and use the same two-CPU quota, 256 MiB limit, cached version directories and scope on both images. Run `python /app/measure.py BEFORE_DIR AFTER_DIR NODE_ID`. It times fresh indexing of the second raw file separately from comparison of the existing pinned indexes. CPU percentage includes child processes, with 100% representing one fully used core. Compare ordered row digests as well as counts. This excludes upstream download time.
+
+## Adaptive warming in 1.2.0
+
+The resident worker checks active files every five minutes and caches each active scope independently. Remove the old host timer and warming script. See the [worker guide](snapshot/README.md#resident-scheduling-in-120) for budgets, verification, cache compatibility and rollback.

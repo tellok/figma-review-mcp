@@ -2,16 +2,16 @@
 
 The review service queues one job at a time. For large comparisons two spawned readers use independent read-only SQLite connections and bounded batches. Candidate order is preserved. It downloads a pinned version from api.figma.com in 128 KiB blocks, decodes gzip incrementally, and saves each immutable response as file.json. A Go scanner reads that file with encoding/json/jsontext and streams compact rows to the Python SQLite writer. Each row retains the node ID, parent, preorder interval, name, type, child IDs in order, a SHA-256 digest and the offsets of the two byte ranges around the children array. It does not store a second copy of the node properties. Memory depends on the largest individual value, depth, child list and SQLite caches.
 
-The scanner hashes each node's own fields plus its ordered child IDs. SQL matches nodes by stable ID, checks parent IDs and selects candidate differences in each requested subtree. For candidate modifications, the reader seeks to the two ranges, inserts the child IDs and compares normalized attributes. This ignores changes in wire formatting and object key order. Direct node reads use the same offsets. Legacy v4 rows are readable, but mixing old and new indexes requires additional normalization work. Never edit a cached raw file in place because it would invalidate offsets. Full snapshots never cross the MCP gateway during comparison.
+The scanner hashes each node's own fields plus its ordered child IDs. SQL matches nodes by stable ID and checks parent IDs for the version pair. For candidate modifications, the reader seeks to the two ranges, inserts the child IDs and compares normalized attributes. This ignores changes in wire formatting and object key order. Direct node reads use the same offsets. Legacy v4 rows are readable, but mixing old and new indexes requires additional normalization work. Never edit a cached raw file in place because it would invalidate offsets. Full snapshots never cross the MCP gateway during comparison.
 
 ## Install
 
 Build on a machine of the target architecture, then transfer the images with docker save and docker load. From the repository root run
 
 ```sh
-docker build -t local/figma-review-mcp:1.1.0 .
-docker build -t local/figma-review-worker:1.1.0 snapshot
-docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1.1.0 python -m unittest test_engine
+docker build -t local/figma-review-mcp:1.2.0 .
+docker build -t local/figma-review-worker:1.2.0 snapshot
+docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1.2.0 python -m unittest test_engine
 ```
 
 Place compose.yaml on a persistent, private data volume. Run these commands in its directory on the target.
@@ -42,14 +42,22 @@ Keep the same versions, paths and nodeIds when switching views. Scope is part of
 
 Use the private socket download described in the project README or read base64 chunks via figma_download_snapshot with the export ticket and byte offset. Validate the compressed SHA256 and line count. The cache stores report and export alongside the comparison. Keep tickets and file contents out of logs. Timings are milliseconds for newly computed jobs. Older cached jobs may lack timings. Worker logs include stage, duration, cache status and error class.
 
-## Incremental indexes and optional precomputation
+## Resident scheduling in 1.2.0
 
-Every new REST snapshot still requires a full download and scan. With an unchanged node tree, the worker hard-links a full SQLite checkpoint inside the same file, credentials and geometry namespace. A small delta.db stores overrides and byte-offset runs. It compares two snapshots sharing that checkpoint by reading the union of overridden positions. It never chains deltas. Removing an older snapshot does not invalidate the linked checkpoint. Do not edit linked indexes in place. Structural changes, large patches, unsupported hard links or older formats trigger a new full index. Existing full snapshots remain readable.
+Run one worker per cache. Scheduling starts automatically. Set FIGMA_PREWARM=0 on the worker and restart it to disable background checks. Remove the old host cron entry and figma-warm.sh. No file keys, page IDs, additional token files or exposed ports are needed.
 
-Optionally schedule a single check using a host timer with a non-overlapping lock. Pipe only the file owner's Figma token on stdin to the running worker with a command such as
+The first client request after a restart teaches the worker which credential, file and geometry namespace to follow. Tokens and demand history stay in memory. A five-minute timer checks the latest 30 saved versions for up to four active namespaces. Real REST reads, snapshot requests and comparison submissions contribute to ranking. Polls, pagination and warming do not increase demand. Scores halve hourly and expire after 24 hours. The worker retains up to 64 namespaces and 64 scopes per namespace. Reading version history or resolving latest can signal a new head early. Duplicate head signals are coalesced. There is no public webhook listener.
 
-```sh
-docker exec -i figma-snapshot-worker python /app/prewarm.py FILE_KEY PAGE_ID_1 PAGE_ID_2
-```
+The worker warms the newest pair, then the last earlier Shanghai calendar day against the newest when available. It checks the whole document and up to six individual scopes per namespace. Once indexes exist, nested reads also identify their containing pages on both sides. Missing entries are queued within budget. Existing results are checked without extending their lifetime. No new snapshot or comparison is required on an unchanged hit. Results may be rebuilt after eviction.
 
-This polls the latest 30 versions. It queues the newest pair and, when available and different, the latest saved version before that Shanghai calendar day against the newest. It warms the full document and the combined optional page scope without vector geometry. It records a successful version signature and avoids touching unchanged snapshots. After idle expiry the first manual request can rebuild an evicted result. The timer does not send notifications or change the client's comparison baseline.
+One queue writer, two CPUs, 256 MiB, a 3 GiB free-space gate, up to 16 background submissions and eight background API calls including downloads per five-minute window bound work. Two queue slots are reserved for client submissions. A 429 pauses background work for that credential for Retry-After (seconds or HTTP date, default one hour). Foreground latest checks remain live. Backoff and demand reset on restart. Check worker logs for warm check timer or hint, calls and jobs. After a real read, verify an unchanged timer cycle queues zero jobs once the cache is complete. Poll a pinned pair with one page ID at a time and verify cacheHit, scope and coverage.
+
+## Index and comparison behavior
+
+Each uncached version still needs a full upstream download and streaming scan. Compare downloadMs and indexMs separately. Within a credential, file and geometry namespace, a hard-linked immutable SQLite checkpoint supplies unchanged properties by stable node ID. Sparse edits use byte shifts. Structural edits store current membership, positions, parents and offsets in a layout table. Removed IDs are absent, moved IDs reuse matching payloads and ordered child IDs detect reordering. Check indexMode and reusedNodes. Large payload patches, unsupported links or incompatible checkpoints fall back to full indexes. No delta chains are created.
+
+The first scoped request can compute the entire version pair. Later scopes filter the ordered result by node ID and both ancestor paths, including removals and moves across scope boundaries. Overlapping selections include a row once. pairCacheHit and filteredFromPair describe the initial build. compareMs covers the local pass and jobMs includes dependency work. Old scoped entries keep their original ordering until eviction.
+
+## Migration and rollback
+
+Before switching, retain both old images, configuration, allowlist and a private, consistent pre-upgrade cache backup. Keep the cache and Unix socket mounts. Start the new worker and adapter together. Verify ten tools including six snapshot tools and no rendering tools. No database conversion is required. Never run both workers on the same cache. For rollback stop the new worker, restore the old images and configuration and use the pre-upgrade backup or a fresh cache. Older workers cannot interpret structural layouts. Leave external warming disabled. Never include cache contents, tickets, credentials or recovery copies in a release.

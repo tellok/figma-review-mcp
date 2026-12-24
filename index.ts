@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { snapshotRequest, snapshotTools } from "./src/snapshots.js";
+import { activity, snapshotRequest, snapshotTools } from "./src/snapshots.js";
 
 const apiKey = process.env.FIGMA_API_KEY;
 if (!apiKey) throw Error("Set FIGMA_API_KEY");
@@ -68,6 +68,8 @@ async function rest(name: string, args: unknown) {
   });
   if (!res.ok) {
     await res.body?.cancel();
+    if (res.status === 429)
+      await activity({ fileKey, retryAfter: res.headers.get("retry-after") }, apiKey!);
     throw Error(
       "Figma HTTP " +
         res.status +
@@ -85,10 +87,17 @@ async function rest(name: string, args: unknown) {
       );
     chunks.push(Buffer.from(chunk));
   }
-  return JSON.parse(Buffer.concat(chunks).toString());
+  const result = JSON.parse(Buffer.concat(chunks).toString());
+  const head = suffix === "/versions" && !params.before && !params.after
+    ? result.versions?.[0]?.id : undefined;
+  await activity({
+    fileKey, paths: params.geometry === "paths", head,
+    nodeIds: params.ids?.split(",").slice(0, 32).filter((id: string) => id.length <= 160),
+  }, apiKey!);
+  return result;
 }
 const server = new Server(
-  { name: "figma-review", version: "1.1.0" },
+  { name: "figma-review", version: "1.2.0" },
   { capabilities: { tools: {} } },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({

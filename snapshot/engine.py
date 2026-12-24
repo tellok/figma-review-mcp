@@ -1,13 +1,10 @@
 """Immutable, versioned snapshots. Never build a document tree in RAM."""
 
 import contextlib
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
-from functools import lru_cache
-from itertools import batched
 import gzip
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -15,6 +12,9 @@ import subprocess
 import time
 import urllib.request
 from array import array
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+from itertools import batched
 
 RESERVE = 3 << 30
 MAX_FILE = 768 << 20
@@ -80,14 +80,17 @@ def index_file(raw, db, version, base=None):
     """)
     if base:
         size = base.execute("SELECT endpos FROM nodes WHERE pos=1").fetchone()[0]
-        shifts = array("q", [0]) * (size + 1)
+        missing = -(1 << 63)
+        shifts = array("q", [missing]) * (size + 1)
+        shifts[0] = 0
+        structural = False
         db.execute("CREATE TABLE shifts(pos INTEGER PRIMARY KEY, delta INTEGER)")
     pages = []
     meta = None
     count = 0
 
     def rows(pipe):
-        nonlocal meta, count
+        nonlocal meta, count, structural
         for line in pipe:
             record = json.loads(line)
             if isinstance(record, dict):
@@ -113,16 +116,47 @@ def index_file(raw, db, version, base=None):
             checksum = bytes.fromhex(checksum)
             if base:
                 prior = base.execute(
-                    """SELECT endpos,id,parent,hash,start,prefix_end,suffix_start,stop
-                                     FROM nodes WHERE pos=?""",
-                    (pos,),
+                    """SELECT pos,endpos,parent,hash,start,prefix_end,suffix_start,stop
+                       FROM nodes WHERE id=?""",
+                    (nid,),
                 ).fetchone()
-                if not prior or prior[:3] != (last, nid, parent or None):
-                    raise NewBase
-                shift = start - prior[4]
-                shifts[pos] = shift
+                shift = start - prior[4] if prior else 0
+                if not structural and (
+                    not prior or prior[:3] != (pos, last, parent or None)
+                ):
+                    # Until the first structural edit, offsets alone suffice. The
+                    # scanner emits postorder, so previously seen positions may
+                    # have gaps where ancestors have not yet been emitted.
+                    structural = True
+                    db.execute("""CREATE TABLE layout(pos INTEGER PRIMARY KEY,endpos INTEGER,
+                               id TEXT UNIQUE,parent INTEGER,basepos INTEGER,shift INTEGER)""")
+                    db.executemany(
+                        "INSERT INTO layout VALUES(?,?,?,?,?,?)",
+                        (
+                            (p, e, i, parent_pos, p, shifts[p])
+                            for p, e, i, parent_pos in base.execute(
+                                "SELECT pos,endpos,id,parent FROM nodes"
+                            )
+                            if shifts[p] != missing
+                        ),
+                    )
+                if structural:
+                    db.execute(
+                        "INSERT INTO layout VALUES(?,?,?,?,?,?)",
+                        (
+                            pos,
+                            last,
+                            nid,
+                            parent or None,
+                            prior[0] if prior else None,
+                            shift,
+                        ),
+                    )
+                else:
+                    shifts[pos] = shift
                 if (
-                    checksum == prior[3]
+                    prior
+                    and checksum == prior[3]
                     and left == prior[5] + shift
                     and right == prior[6] + shift
                     and end == prior[7] + shift
@@ -146,7 +180,7 @@ def index_file(raw, db, version, base=None):
     with (
         raw.open("rb") as src,
         subprocess.Popen(
-            ["/app/figscan"],
+            [os.environ.get("FIGSCAN", "/app/figscan")],
             stdin=src,
             stdout=subprocess.PIPE,
             env={"GOMAXPROCS": "2", "GOMEMLIMIT": "32MiB"},
@@ -161,14 +195,26 @@ def index_file(raw, db, version, base=None):
         if proc.wait() or not meta or meta.get("version") != version or not count:
             raise ValueError("wrong version or incomplete file")
     if base:
-        if count != size:
+        overrides = db.execute("SELECT count(*) FROM nodes").fetchone()[0]
+        if overrides > max(64, count // 3):
             raise NewBase
-        db.executemany(
-            "INSERT INTO shifts VALUES(?,?)",
-            ((i, shifts[i]) for i in range(1, size + 1) if shifts[i] != shifts[i - 1]),
-        )
-        if db.total_changes > max(64, count // 3):
-            raise NewBase
+        if structural:
+            # Only IDs in layout belong to this version.
+            meta.update(indexMode="structural", reusedNodes=count - overrides)
+        else:
+            if count != size:
+                raise NewBase
+            db.executemany(
+                "INSERT INTO shifts VALUES(?,?)",
+                (
+                    (i, shifts[i])
+                    for i in range(1, size + 1)
+                    if shifts[i] != shifts[i - 1]
+                ),
+            )
+            meta.update(indexMode="sparse", reusedNodes=count - overrides)
+    else:
+        meta.update(indexMode="full", reusedNodes=0)
     db.execute("CREATE UNIQUE INDEX node_ids ON nodes(id)")
     db.commit()
     return dict(meta, nodes=count, pages=pages)
@@ -256,6 +302,15 @@ def snapshot(root, key, version, token, paths, progress):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def has_layout(db, schema):
+    return (
+        db.execute(
+            f"SELECT 1 FROM {schema}_edits.sqlite_master WHERE name='layout'"
+        ).fetchone()
+        is not None
+    )
+
+
 def overlay(db, path, schema, view):
     """Expose the same nodes to all readers, adjusting offsets only on lookup."""
     delta = path / "delta.db"
@@ -279,6 +334,13 @@ def overlay(db, path, schema, view):
     columns = ",".join(
         f"CASE WHEN e.pos IS NULL THEN n.{k} ELSE e.{k} END AS {k}" for k in fields
     )
+    if has_layout(db, schema):
+        db.execute(f"""CREATE TEMP VIEW {view} AS
+            SELECT l.pos,l.endpos,l.id,l.parent,{columns},
+                   CASE WHEN e.pos IS NULL THEN l.shift ELSE 0 END AS displacement
+            FROM {edits}.layout l LEFT JOIN {schema}.nodes n ON n.pos=l.basepos
+            LEFT JOIN {edits}.nodes e ON e.pos=l.pos""")
+        return
     db.execute(f"""CREATE TEMP VIEW {view} AS SELECT n.pos,n.endpos,n.id,n.parent,{columns},
       CASE WHEN e.pos IS NULL THEN COALESCE((SELECT delta FROM {edits}.shifts
           WHERE pos<=n.pos ORDER BY pos DESC LIMIT 1),0) ELSE 0 END AS displacement
@@ -313,7 +375,14 @@ def candidates(db, ranges, shared):
     edits = {
         r[1] for r in db.execute("PRAGMA database_list") if r[1].endswith("_edits")
     }
-    if shared:
+    layouts = {
+        s for s in ("main", "other") if s + "_edits" in edits and has_layout(db, s)
+    }
+
+    def table(schema):
+        return schema + "_edits.layout" if schema in layouts else schema + ".nodes"
+
+    if shared and not layouts:
         # A shared checkpoint guarantees identical tree positions and IDs.
         # Read only positions overridden by one of the two sparse patches.
         if edits:
@@ -333,22 +402,26 @@ def candidates(db, ranges, shared):
     # Join physical tables to avoid SQLite materializing an entire nested view.
     for idx, (l, r) in enumerate([("main", "other"), ("other", "main")]):
         if idx and ranges[0] and ranges[0][0][0] == 1:
-            sql = """SELECT a.id,b.pos,0 FROM other.nodes a
-                     LEFT JOIN main.nodes b ON b.id=a.id
+            sql = f"""SELECT a.id,b.pos,0 FROM {table(l)} a
+                     LEFT JOIN {table(r)} b ON b.id=a.id
                      WHERE a.pos BETWEEN ? AND ? AND b.id IS NULL ORDER BY a.pos"""
         else:
             joins = ""
             hashes = []
             for schema, alias in ((l, "a"), (r, "b")):
-                if schema + "_edits" in edits:
+                if schema in layouts:
+                    joins += f" LEFT JOIN {schema}.nodes {alias}n ON {alias}n.pos={alias}.basepos"
+                    joins += f" LEFT JOIN {schema}_edits.nodes {alias}e ON {alias}e.pos={alias}.pos"
+                    hashes.append(f"COALESCE({alias}e.hash,{alias}n.hash)")
+                elif schema + "_edits" in edits:
                     joins += f" LEFT JOIN {schema}_edits.nodes {alias}e ON {alias}e.pos={alias}.pos"
                     hashes.append(f"COALESCE({alias}e.hash,{alias}.hash)")
                 else:
                     hashes.append(alias + ".hash")
             sql = f"""SELECT a.id,b.pos,p.id IS NOT q.id
-                FROM {l}.nodes a LEFT JOIN {r}.nodes b ON b.id=a.id
-                LEFT JOIN {l}.nodes p ON p.pos=a.parent
-                LEFT JOIN {r}.nodes q ON q.pos=b.parent
+                FROM {table(l)} a LEFT JOIN {table(r)} b ON b.id=a.id
+                LEFT JOIN {table(l)} p ON p.pos=a.parent
+                LEFT JOIN {table(r)} q ON q.pos=b.parent
                 {joins}
                 WHERE a.pos BETWEEN ? AND ? AND
                       (b.id IS NULL OR {hashes[0]} != {hashes[1]} OR p.id IS NOT q.id)
@@ -458,8 +531,8 @@ def differences(a, b, items):
         initializer=start_reader,
         initargs=(a, b),
     ) as pool:
-        from itertools import chain
         from collections import deque
+        from itertools import chain
 
         queue = deque()
         for batch in chain(first, batches):
@@ -470,7 +543,23 @@ def differences(a, b, items):
             yield from queue.popleft().result()
 
 
-def compare(a, b, dest, ids=()):
+def filtered(source, ids):
+    selected = set(ids)
+    with contextlib.closing(
+        sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        for (data,) in db.execute("SELECT data FROM changes ORDER BY seq"):
+            item = json.loads(data)
+            if item["id"] in selected or any(
+                nid in selected
+                for side in ("before", "after")
+                if item[side]
+                for nid, _ in item[side]["path"]
+            ):
+                yield item["change"], data
+
+
+def compare(a, b, dest, ids=(), source=None):
     db = connect(a)
     db.execute(
         "ATTACH DATABASE ? AS other", ("file:" + str(b / "index.db") + "?mode=ro",)
@@ -493,7 +582,8 @@ def compare(a, b, dest, ids=()):
             sum(end - start + 1 for start, end in intervals) for intervals in ranges
         ]
         items = candidates(db, ranges, (a / "index.db").samefile(b / "index.db"))
-        for kind, data in differences(a, b, items):
+        rows = filtered(source, ids) if source else differences(a, b, items)
+        for kind, data in rows:
             counts[kind] += 1
             out.execute("INSERT INTO changes(data) VALUES (?)", (data,))
         out.commit()

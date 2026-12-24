@@ -255,10 +255,118 @@ class TestSnapshot(unittest.TestCase):
         shutil.rmtree(a)
         self.assertEqual(engine.compare(b, c, self.root / "out")["modified"], 1)
         d = build("4", "x", True)
-        self.assertFalse((d / "delta.db").exists())
+        self.assertTrue((d / "delta.db").exists())
         self.assertEqual(engine.compare(c, d, self.root / "next")["added"], 1)
 
-    def test_precompute(self):
+    def test_structural_matches_independent_indexes(self):
+        import time
+
+        trees = [
+            node(
+                0,
+                node(1, node(3, node(7)), node(5), node(8)),
+                node(2, node(9)),
+                node(10),
+            ),
+            node(
+                0,
+                node(2, node(3, node(7)), node(6), node(9)),
+                node(1, node(8)),
+                node(11),
+            ),
+            node(
+                0,
+                node(2, node(9), node(6), node(3, node(7))),
+                node(1, node(8, text="edit")),
+                node(11),
+            ),
+        ]
+
+        def rows(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return [
+                    json.loads(r[0])
+                    for r in db.execute("SELECT data FROM changes ORDER BY seq")
+                ]
+
+        for i, tree in enumerate(trees, 1):
+            v = str(i)
+            tmp = self.root / (v + ".partial")
+            tmp.mkdir()
+            (tmp / "file.json").write_bytes(
+                engine.encode({"document": tree, "version": v})
+            )
+            info = engine.build_index(tmp, v)
+            if i > 1:
+                self.assertEqual(info["indexMode"], "structural")
+                self.assertGreater(info["reusedNodes"], 0)
+            (tmp / "info.json").write_bytes(engine.encode(info))
+            tmp.rename(self.root / v)
+        for i, tree in enumerate(trees, 1):
+            self.build(str(i + 10), tree)
+        for i, j in [(1, 2), (2, 3), (3, 1)]:
+            a, b = self.root / str(i), self.root / str(j)
+            full = self.root / f"full{i}"
+            engine.compare(a, b, full)
+            for k, ids in enumerate(
+                [[], ["1"], ["2"], ["1", "2", "3"], ["3"], ["10", "11"]]
+            ):
+                if i == 2 and k == 5:
+                    continue
+                dest = self.root / f"scope{i}-{k}"
+                ref = self.root / f"ref{i}-{k}"
+                actual = engine.compare(a, b, dest, ids, full if ids else None)
+                expected = engine.compare(
+                    self.root / str(i + 10), self.root / str(j + 10), ref, ids
+                )
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    sorted(rows(dest), key=lambda r: r["id"]),
+                    sorted(rows(ref), key=lambda r: r["id"]),
+                )
+
+        def compare(ids):
+            return service.comparison(
+                self.root,
+                ["abc", ["1", "2"], False, ids],
+                [self.root / "1", self.root / "2"],
+                [True, True],
+                time.monotonic(),
+            )
+
+        self.assertFalse(compare(["1"])["pairCacheHit"])
+        with patch.object(engine, "differences", side_effect=AssertionError):
+            self.assertTrue(compare(["2"])["pairCacheHit"])
+
+    def test_nested_page_and_timer(self):
+        import prewarm
+
+        token = "t"
+        with patch.object(service, "ROOT", self.root):
+            self.root = self.root / engine.digest(
+                engine.encode([engine.digest(token.encode()), "abc", False])
+            )
+            self.root.mkdir()
+            self.build("1", node(0, node(1, node(3)), node(2)))
+            self.build("2", node(0, node(1), node(2, node(3))))
+            self.assertEqual(
+                service.active_pages((token, "abc", False), ["1", "2"], ["3"]),
+                ["2", "1", "3"],
+            )
+        timer = prewarm.Scheduler()
+        with (
+            patch.object(prewarm.time, "monotonic", return_value=1),
+            patch.object(
+                timer.wake, "wait", side_effect=[False, KeyboardInterrupt]
+            ) as wait,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                timer.run(None)
+            self.assertEqual(wait.call_args.args, (300,))
+
+    def test_timer_and_limits(self):
+        import urllib.error
+
         import prewarm
 
         versions = [
@@ -267,43 +375,122 @@ class TestSnapshot(unittest.TestCase):
             {"id": "3", "created_at": "2026-12-23T03:00:00Z"},
         ]
         self.assertEqual(prewarm.pairs(versions), [("2", "3"), ("1", "3")])
-        ready = {"state": "ready", "complete": True, "coverage": [3, 3], "modified": 1}
-        with (
-            patch.object(prewarm, "latest", return_value=versions),
-            patch.object(
-                prewarm, "submit", side_effect=[{"state": "queued"}] + [ready] * 4
-            ) as submit,
-            patch.object(prewarm.time, "sleep"),
-        ):
-            prewarm.run("file", ["1"], "secret", self.root)
-            self.assertEqual(submit.call_count, 5)
-            self.assertTrue(submit.call_args_list[1].args[2])
-            prewarm.run("file", ["1"], "secret", self.root)
-            self.assertEqual(submit.call_count, 5)
-        self.assertNotIn(b"secret", next(self.root.iterdir()).read_bytes())
+        timer = prewarm.Scheduler()
+        with patch.object(prewarm.time, "monotonic", return_value=100) as clock:
+            timer.record("a", "x", False, ["1", "2"], "3")
+            timer.record("a", "x", False, ["2"])
+            timer.record("a", "y", True)
+            timer.record("b", "x", False)
+            self.assertEqual(timer.active()[0][1], ["2", "1"])
 
-    def test_precompute_failure(self):
+            def latest(key, token):
+                if token == "a":
+                    raise urllib.error.HTTPError(
+                        "", 429, "", {"Retry-After": "600"}, None
+                    )
+                return versions
+
+            calls = []
+            with patch.object(prewarm, "latest", side_effect=latest) as history:
+                timer.tick(lambda t, a: calls.append(t))
+                self.assertEqual(calls, ["b", "b"])
+                clock.return_value += 300
+                timer.tick(lambda t, a: calls.append(t))
+                self.assertEqual(history.call_count, 3)
+                clock.return_value += 300
+                timer.tick(lambda t, a: calls.append(t))
+                self.assertEqual(history.call_count, 5)
+                self.assertFalse(timer.charge("a"))
+                for _ in range(10):
+                    timer.charge("b")
+                self.assertEqual(timer.calls, prewarm.MAX_CALLS)
+                clock.return_value += 86400
+                self.assertEqual(timer.active(), [])
+        with patch.object(prewarm.time, "time", return_value=0):
+            self.assertEqual(prewarm.retry_seconds("Thu, 01 Jan 1970 00:01:00 GMT"), 61)
+
+    def test_scheduler_cold_hot_and_notifications(self):
+        import queue
+
         import prewarm
 
+        class Stop(Exception):
+            pass
+
+        class Jobs(queue.Queue):
+            def get(self, timeout):
+                if self.empty():
+                    raise Stop
+                return super().get(timeout=timeout)
+
+        timer = prewarm.Scheduler()
         versions = [
-            {"id": "2", "created_at": "2026-12-22T16:30:00Z"},
-            {"id": "1", "created_at": "2026-12-22T15:59:00Z"},
+            {"id": str(i), "created_at": f"2026-01-01T00:0{i}:00Z"} for i in [2, 1]
         ]
+
+        def download(path, key, v, token, paths):
+            data = engine.encode(
+                {"version": v, "document": node(0, node(1, text=v), node(2))}
+            )
+            path.write_bytes(data)
+            return engine.digest(data)
+
         with (
-            patch.object(prewarm, "latest", return_value=versions),
-            patch.object(
-                prewarm, "submit", return_value={"state": "failed", "retryAfter": "600"}
-            ) as submit,
+            patch.object(service, "ROOT", self.root),
+            patch.object(service, "scheduler", timer),
+            patch.object(service, "jobs", {}),
+            patch.object(service, "pending", Jobs(8)),
+            patch.object(prewarm, "latest", return_value=versions) as latest,
+            patch.object(engine, "download", side_effect=download) as fetch,
         ):
-            with self.assertRaises(RuntimeError):
-                prewarm.run("file", ["1"], "secret", self.root)
-            prewarm.run("file", ["1"], "secret", self.root)
-            self.assertEqual(submit.call_count, 1)
+            for key in ["x", "y"]:
+                service.dispatch(
+                    "activity",
+                    {"fileKey": key, "nodeIds": ["1", "2"], "head": "2"},
+                    "t",
+                )
+            before = timer.active()
+            timer.tick(service.warm_submit)
+            self.assertEqual(service.pending.qsize(), 6)
+            with self.assertRaises(Stop):
+                service.worker()
+            self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(service.jobs, {})
+            timer.tick(service.warm_submit, True)
+            self.assertEqual(latest.call_count, 2)
+            timer.tick(service.warm_submit)
+            self.assertTrue(service.pending.empty())
+            self.assertEqual(timer.active(), before)
+            for key in ["x", "y"]:
+                for ids in [[], ["1"], ["2"]]:
+                    args = {
+                        "fileKey": key,
+                        "nodeIds": ids,
+                        "fromVersion": "1",
+                        "toVersion": "2",
+                    }
+                    result = service.dispatch("figma_compare_result", args, "t")
+                    self.assertTrue(result["cacheHit"])
+                    self.assertEqual(result["total"], int(ids != ["2"]))
+                    self.assertEqual(
+                        service.dispatch("figma_compare_result", args, "other")[
+                            "state"
+                        ],
+                        "not_found",
+                    )
+            versions.insert(0, {"id": "3", "created_at": "2026-01-01T00:03:00Z"})
+            timer.record("t", "x", False, head="3")
+            timer.tick(service.warm_submit, True)
+            with self.assertRaises(Stop):
+                service.worker()
+            self.assertEqual(fetch.call_count, 5)
+            self.assertEqual(service.jobs, {})
 
 
 class ReportTests(unittest.TestCase):
     def test_complete(self):
         import gzip
+
         from aggregate import report
 
         with tempfile.TemporaryDirectory() as d:
@@ -321,7 +508,7 @@ class ReportTests(unittest.TestCase):
                 component["type"] = "INSTANCE"
                 raw.write_bytes(
                     engine.encode(
-                        dict(version=version, document=node(0, node(1, component)))
+                        {"version": version, "document": node(0, node(1, component))}
                     )
                 )
                 engine.build_index(folder, version)

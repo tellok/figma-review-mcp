@@ -103,6 +103,8 @@ export async function snapshotRequest(
     );
     if (!response.ok) {
       await response.body?.cancel();
+      if (response.status === 429)
+        await activity({ fileKey: parsed.fileKey, retryAfter: response.headers.get("retry-after") }, token);
       return {
         state: "error",
         complete: false,
@@ -128,7 +130,7 @@ export async function snapshotRequest(
     return { state: "error", complete: false, error: "latest_lookup_failed" };
   }
   const checkedAt = new Date().toISOString();
-  const result = await rpc(name, { ...parsed, toVersion: head.id }, token);
+  const result = await rpc(name, { ...parsed, toVersion: head.id, observedHead: head.id }, token);
   if (
     result.state === "ready" &&
     (result.snapshots?.[0]?.version !== parsed.fromVersion ||
@@ -148,6 +150,12 @@ export async function snapshotRequest(
   };
 }
 
+// Private best-effort telemetry. An unavailable worker must not break REST reads.
+export async function activity(args: unknown, token: string) {
+  if (process.env.SNAPSHOT_SOCKET)
+    await rpc("activity", args, token).catch(() => undefined);
+}
+
 function rpc(
   name: string,
   args: unknown,
@@ -164,7 +172,7 @@ function rpc(
           "X-Figma-Token": token,
           "Content-Length": Buffer.byteLength(body),
         },
-        timeout: 15000,
+        timeout: name === "activity" ? 500 : 15000,
       },
       (res) => {
         let data = "";

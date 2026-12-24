@@ -1,7 +1,6 @@
 """Private Unix socket only. A bounded, single-worker queue keeps MCP calls short."""
 
 import base64
-from aggregate import report
 import contextlib
 import http.server
 import json
@@ -18,6 +17,7 @@ import urllib.error
 from collections import Counter
 from pathlib import Path
 
+from aggregate import report
 from engine import (
     RESERVE,
     attributes,
@@ -28,11 +28,13 @@ from engine import (
     encode,
     snapshot,
 )
+from prewarm import Scheduler, retry_seconds
 
 ROOT = Path("/cache")
 SOCKET = Path("/ipc/snapshot.sock")
 TTL = 7 * 86400
 jobs = {}
+scheduler = Scheduler() if os.getenv("FIGMA_PREWARM", "1") != "0" else None
 tickets = {}
 streams = Counter()
 pending = queue.Queue(maxsize=8)
@@ -110,16 +112,84 @@ def cleanup():
     reclaim()
 
 
-def prepare(root, key, versions, token, paths, progress):
+def prepare(root, key, versions, token, paths, progress, warm=False):
     required = {root / v for v in versions}
     dirs = []
     for v in versions:
         if not (root / v).exists() and shutil.disk_usage(ROOT).free < RESERVE:
+            if warm:
+                raise ValueError("disk reserve")
             with lock:
                 reclaim(required, pressure=True)
         # snapshot rechecks actual free space before starting the download.
         dirs.append(snapshot(root, key, v, token, paths, progress))
     return dirs
+
+
+def comparison(root, params, dirs, hits, started):
+    key, versions, paths, ids = params
+    job = digest(encode([root.name, params]))
+    source = None
+    reused = False
+    if ids:
+        full = [key, versions, paths, []]
+        pair = digest(encode([root.name, full]))
+        source = root / (pair + ".db")
+        reused = source.is_file() and (root / (pair + ".json")).is_file()
+        if not reused:
+            comparison(root, full, dirs, hits, started)
+    elif (root / (job + ".db")).is_file() and (root / (job + ".json")).is_file():
+        return json.loads((root / (job + ".json")).read_bytes())
+    temp = root / (job + ".tmp")
+    temp.unlink(missing_ok=True)
+    begin = time.monotonic()
+    result = compare(*dirs, temp, ids, source)
+    temp.replace(root / (job + ".db"))
+    result.update(
+        compareMs=round((time.monotonic() - begin) * 1000),
+        pairCacheHit=reused,
+        filteredFromPair=bool(ids),
+        snapshots=[json.loads((p / "info.json").read_bytes()) for p in dirs],
+        state="ready",
+        jobId=job,
+        initialSnapshotHits=hits,
+        jobMs=round((time.monotonic() - started) * 1000),
+    )
+    tmp = root / (job + ".json.tmp")
+    tmp.write_bytes(encode(result))
+    tmp.replace(root / (job + ".json"))
+    return result
+
+
+def active_pages(identity, versions, ids):
+    """Map nested reads to their containing pages on either cached side."""
+    token, key, paths = identity
+    root = ROOT / digest(encode([digest(token.encode()), key, paths]))
+    pages = {}
+    with lock:
+        for v in reversed(versions):
+            path = root / v
+            if not ids or not (path / "index.db").exists():
+                continue
+            with contextlib.closing(connect(path)) as db:
+                for nid in ids:
+                    row = db.execute(
+                        "SELECT id,parent FROM nodes WHERE id=?", (nid,)
+                    ).fetchone()
+                    while row and row[1] and row[1] != 1:
+                        row = db.execute(
+                            "SELECT id,parent FROM nodes WHERE pos=?", (row[1],)
+                        ).fetchone()
+                    if row and row[1] == 1:
+                        pages.setdefault(nid, []).append(row[0])
+    return list(dict.fromkeys([p for nid in ids for p in pages.get(nid, [])] + ids))
+
+
+def warm_submit(token, args):
+    with lock:
+        if pending.qsize() >= 6 or shutil.disk_usage(ROOT).free < RESERVE:
+            return "busy"
+        return dispatch("figma_compare_versions", args, token, warm=True)["state"]
 
 
 def worker():
@@ -130,15 +200,15 @@ def worker():
                 cleanup()
             next_cleanup = time.monotonic() + 300
         try:
-            job, root, params, token = pending.get(timeout=300)
+            job, root, params, token, warm = pending.get(timeout=300)
         except queue.Empty:
             continue
 
         started = time.monotonic()
-        stamps = {}
 
-        def progress(stage, version=None, job=job):
-            stamps[stage] = time.monotonic()
+        def progress(stage, version=None, job=job, warm=warm, token=token):
+            if warm and stage == "downloading" and not scheduler.charge(token):
+                raise RuntimeError("warm budget")
             jobs[job] = {
                 "jobId": job,
                 "state": stage,
@@ -148,7 +218,7 @@ def worker():
             print(job[:10], stage, flush=True)
 
         try:
-            key, versions, paths, ids = params[:4]
+            key, versions, paths = params[:3]
             if len(params) > 4:
                 progress("summarizing")
                 result = json.loads((root / (job + ".json")).read_bytes())
@@ -168,45 +238,47 @@ def worker():
             hits = [(root / v).exists() for v in versions]
             root.mkdir(exist_ok=True)
             os.utime(root, None)
-            dirs = prepare(root, key, versions, token, paths, progress)
-            result = {
-                "snapshots": [json.loads((p / "info.json").read_bytes()) for p in dirs]
-            }
+            if warm and (
+                shutil.disk_usage(ROOT).free < RESERVE
+                or scheduler.after.get(token, 0) > time.monotonic()
+            ):
+                raise RuntimeError("warm budget")
+            dirs = prepare(root, key, versions, token, paths, progress, warm)
             if len(dirs) == 2:
                 progress("comparing")
-                temp = root / (job + ".tmp")
-                temp.unlink(missing_ok=True)
-                result.update(compare(*dirs, temp, ids))
-                result["compareMs"] = round(
-                    (time.monotonic() - stamps["comparing"]) * 1000
-                )
-                temp.replace(root / (job + ".db"))
-            result.update(
-                state="ready",
-                jobId=job,
-                complete=True,
-                initialSnapshotHits=hits,
-                jobMs=round((time.monotonic() - started) * 1000),
-            )
-            (root / (job + ".json.tmp")).write_bytes(encode(result))
-            (root / (job + ".json.tmp")).replace(root / (job + ".json"))
+                result = comparison(root, params, dirs, hits, started)
+            else:
+                result = {
+                    "snapshots": [json.loads((dirs[0] / "info.json").read_bytes())],
+                    "state": "ready",
+                    "jobId": job,
+                    "complete": True,
+                    "initialSnapshotHits": hits,
+                    "jobMs": round((time.monotonic() - started) * 1000),
+                }
+                tmp = root / (job + ".json.tmp")
+                tmp.write_bytes(encode(result))
+                tmp.replace(root / (job + ".json"))
             jobs.pop(job, None)
             print(job[:10], "ready", result["jobMs"], hits, flush=True)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             code = type(err).__name__
             if isinstance(err, urllib.error.HTTPError):
                 code += " " + str(err.code)
+                if err.code == 429 and scheduler:
+                    scheduler.backoff(token, err.headers.get("Retry-After"))
             jobs[job] = {
                 "jobId": job,
                 "state": "failed",
                 "complete": False,
                 "error": code,
-                "retryAfter": err.headers.get("Retry-After")
-                if isinstance(err, urllib.error.HTTPError)
+                "retryAfter": retry_seconds(err.headers.get("Retry-After"))
+                if isinstance(err, urllib.error.HTTPError) and err.code == 429
                 else None,
             }
             print(job[:10], code, flush=True)
         finally:
+            del progress
             token = None
             pending.task_done()
 
@@ -223,7 +295,7 @@ def valid(s, pattern):
     return s
 
 
-def dispatch(name, a, token):
+def dispatch(name, a, token, warm=False):
     expire()
     if name == "figma_download_snapshot" and a.get("ticket"):
         entry = tickets.get(a["ticket"])
@@ -246,7 +318,16 @@ def dispatch(name, a, token):
     key = valid(a.get("fileKey"), r"[A-Za-z0-9_-]{1,128}")
     paths = bool(a.get("paths", False))
     root = ROOT / digest(encode([digest(token.encode()), key, paths]))
-    if root.exists():
+    if name == "activity":
+        if scheduler:
+            if "retryAfter" in a:
+                scheduler.backoff(token, a["retryAfter"])
+            else:
+                scheduler.record(
+                    token, key, paths, a.get("nodeIds", [])[:32], a.get("head")
+                )
+        return {"state": "ok"}
+    if root.exists() and not warm:
         os.utime(root, None)
     if name in (
         "figma_prepare_snapshot",
@@ -270,20 +351,49 @@ def dispatch(name, a, token):
             or a.get("offset", 0) < 0
         ):
             raise ValueError("page")
+        if (
+            scheduler
+            and not warm
+            and name != "figma_compare_result"
+            and not a.get("offset")
+        ):
+            scheduler.record(token, key, paths, ids, a.get("observedHead"))
         job = digest(encode([root.name, params]))
         status = root / (job + ".json")
         cache_files = [status, *[root / v for v in versions]]
         if len(versions) == 2:
             cache_files.append(root / (job + ".db"))
         if not all(p.exists() for p in cache_files):
+            if (
+                warm
+                and ids
+                and all((root / v / "info.json").exists() for v in versions)
+            ):
+                # Stale/deleted scopes are valid if present on either side.
+                with contextlib.ExitStack() as stack:
+                    trees = [
+                        stack.enter_context(contextlib.closing(connect(root / v)))
+                        for v in versions
+                    ]
+                    if not any(
+                        d.execute(
+                            "SELECT 1 FROM nodes WHERE id=?", (ids[0],)
+                        ).fetchone()
+                        for d in trees
+                    ):
+                        return {"state": "missing"}
             if name == "figma_compare_result":
                 return jobs.get(job, {"state": "not_found", "complete": False})
+            if warm and job in jobs and jobs[job]["state"] != "failed":
+                return {"state": "pending"}
             if job not in jobs or jobs[job]["state"] == "failed":
                 if pending.full():
                     return {"state": "busy", "complete": False}
                 jobs[job] = {"state": "queued", "jobId": job, "complete": False}
-                pending.put_nowait((job, root, params, token))
+                pending.put_nowait((job, root, params, token, warm))
             return jobs.get(job, {"state": "queued", "jobId": job, "complete": False})
+        if warm:
+            return {"state": "ready"}
         for p in cache_files:
             os.utime(p, None)
         result = json.loads(status.read_bytes())
@@ -300,7 +410,9 @@ def dispatch(name, a, token):
                         if pending.full():
                             return {"state": "busy", "complete": False}
                         jobs[job] = {"state": "queued", "jobId": job, "complete": False}
-                        pending.put_nowait((job, root, params + ["aggregate"], None))
+                        pending.put_nowait(
+                            (job, root, params + ["aggregate"], None, False)
+                        )
                     return jobs.get(
                         job, {"state": "summarizing", "complete": False, "jobId": job}
                     )
@@ -363,6 +475,8 @@ def dispatch(name, a, token):
     path = root / version
     if not path.is_dir():
         return {"state": "not_found", "complete": False}
+    if scheduler:
+        scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
     os.utime(path, None)
     info = json.loads((path / "info.json").read_bytes())
     if name == "figma_get_snapshot_info":
@@ -472,4 +586,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     SOCKET.unlink(missing_ok=True)
     threading.Thread(target=worker, daemon=True).start()
+    if scheduler:
+        threading.Thread(
+            target=scheduler.run, args=(warm_submit, active_pages), daemon=True
+        ).start()
     Server(str(SOCKET), Handler).serve_forever()

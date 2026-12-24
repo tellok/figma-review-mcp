@@ -1,18 +1,19 @@
-"""One scheduled check. Read the Figma token from stdin, never from argv."""
+"""In-process, bounded demand history. No credentials or activity on disk."""
 
 import datetime as dt
-import http.client
 import json
-import os
 import re
-import socket
-import sys
+import threading
 import time
-import urllib.error
 import urllib.request
-from pathlib import Path
+from email.utils import parsedate_to_datetime
 
-from engine import digest, encode
+INTERVAL = 300
+IDLE = 86400
+MAX_FILES = 4
+MAX_PAGES = 6
+MAX_CALLS = 8
+MAX_JOBS = 16
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -50,102 +51,173 @@ def pairs(versions):
     return targets
 
 
-class Local(http.client.HTTPConnection):
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(30)
-        self.sock.connect("/ipc/snapshot.sock")
-
-
-def submit(token, params, poll=False):
-    conn = Local("localhost")
+def retry_seconds(value):
     try:
-        conn.request(
-            "POST",
-            "/",
-            encode(
-                {
-                    "name": "figma_compare_result"
-                    if poll
-                    else "figma_compare_versions",
-                    "args": params,
-                }
-            ),
-            {"X-Figma-Token": token},
-        )
-        return json.loads(conn.getresponse().read())
-    finally:
-        conn.close()
-
-
-def run(key, scope, token, root=Path("/cache")):
-    if not token or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key):
-        raise ValueError("configuration")
-    state = root / (".warm-" + digest(encode([digest(token.encode()), key, scope])))
-    saved = json.loads(state.read_bytes()) if state.exists() else {}
-    if saved.get("after", 0) > time.time():
-        print("backoff")
-        return
-
-    def save(data):
-        tmp = state.with_suffix(".tmp")
-        tmp.write_bytes(encode(data))
-        tmp.replace(state)
-
-    try:
-        targets = pairs(latest(key, token))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 429:
-            save(
-                dict(
-                    saved,
-                    after=time.time() + int(exc.headers.get("Retry-After") or 3600),
-                )
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        try:
+            return max(
+                1, int(parsedate_to_datetime(value).timestamp() - time.time()) + 1
             )
-        raise
-    if not targets:
-        print("insufficient history")
-        return
-    signature = digest(encode(targets))
-    if saved.get("ready") == signature:
-        print("unchanged")
-        return
-    requests = [
-        {"fileKey": key, "fromVersion": a, "toVersion": b, "nodeIds": ids}
-        for a, b in targets
-        for ids in ([[], scope] if scope else [[]])
-    ]
-    deadline = time.monotonic() + 1200
-    for params in requests:
-        poll = False
-        while time.monotonic() < deadline:
-            result = submit(token, params, poll)
-            status = result["state"]
-            if status == "ready" and result["complete"]:
-                print("ready", result["coverage"], result["modified"], flush=True)
-                break
-            if status == "failed" and result.get("retryAfter"):
-                save(dict(saved, after=time.time() + int(result["retryAfter"])))
-            if status not in {
-                "busy",
-                "queued",
-                "downloading",
-                "indexing",
-                "comparing",
-                "not_found",
-            }:
-                raise RuntimeError("snapshot job unavailable")
-            poll = status not in {"busy", "not_found"}
-            time.sleep(15)
-        else:
-            raise TimeoutError()
-    save({"ready": signature})
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return 3600
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
-    try:
-        run(sys.argv[1], sorted(set(sys.argv[2:])), sys.stdin.readline().strip())
-    except Exception as err:  # noqa: BLE001 - never print credentials or upstream bodies
-        print("prewarm failed", type(err).__name__, getattr(err, "code", ""))
-        sys.exit(1)
+class Scheduler:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.activity = {}
+        self.after = {}
+        self.heads = {}
+        self.calls = 0
+        self.remaining = MAX_JOBS
+        self.wake = threading.Event()
+        self.checked = {}
+
+    def record(self, token, key, paths, ids=(), head=None):
+        now = time.monotonic()
+        with self.lock:
+            k = (token, key, paths)
+            entries = self.activity.setdefault(k, {})
+            for nid in ["", *sorted(set(ids))]:
+                if nid and not re.fullmatch(r"[0-9I:;_-]{1,160}", nid):
+                    continue
+                score, last = entries.get(nid, (0, now))
+                entries[nid] = (1 + score * 2 ** ((last - now) / 3600), now)
+            if len(entries) > 65:
+                for nid in sorted(
+                    (i for i in entries if i), key=lambda i: entries[i][1]
+                )[:-64]:
+                    del entries[nid]
+            if len(self.activity) > 64:
+                self.drop(min(self.activity, key=lambda x: self.activity[x][""][1]))
+            if head and self.heads.get(k) != head:
+                self.heads[k] = head
+                self.wake.set()
+
+    def drop(self, k):
+        self.activity.pop(k, None)
+        self.heads.pop(k, None)
+        self.checked.pop(k, None)
+
+    def rank(self, entries, now):
+        return sorted(
+            (i for i in entries if i and now - entries[i][1] < IDLE),
+            key=lambda i: entries[i][0] * 2 ** ((entries[i][1] - now) / 3600),
+            reverse=True,
+        )
+
+    def active(self):
+        now = time.monotonic()
+        with self.lock:
+            for k, entries in list(self.activity.items()):
+                if now - entries[""][1] >= IDLE:
+                    self.drop(k)
+                else:
+                    for nid, (_, last) in list(entries.items()):
+                        if now - last >= IDLE:
+                            del entries[nid]
+            self.after = {t: v for t, v in self.after.items() if v > now}
+            scores = {
+                k: e[""][0] * 2 ** ((e[""][1] - now) / 3600)
+                for k, e in self.activity.items()
+                if k[0] not in self.after
+            }
+            return [
+                (k, self.rank(self.activity[k], now)[:MAX_PAGES])
+                for k in sorted(scores, key=scores.get, reverse=True)[:MAX_FILES]
+            ]
+
+    def backoff(self, token, value):
+        with self.lock:
+            self.after[token] = max(
+                self.after.get(token, 0), time.monotonic() + retry_seconds(value)
+            )
+
+    def charge(self, token):
+        with self.lock:
+            if self.calls >= MAX_CALLS or self.after.get(token, 0) > time.monotonic():
+                return False
+            self.calls += 1
+            return True
+
+    def tick(self, submit, notified=False, resolve=None):
+        with self.lock:
+            if not notified:
+                self.calls = 0
+                self.remaining = MAX_JOBS
+        work = []
+        for k, ids in self.active():
+            token, key, paths = k
+            with self.lock:
+                if notified and (
+                    not self.heads.get(k) or self.heads[k] == self.checked.get(k)
+                ):
+                    continue
+                hint = self.heads.get(k)
+            if not self.charge(token):
+                continue
+            try:
+                versions = latest(key, token)
+                targets = pairs(versions)
+                with self.lock:
+                    self.checked[k] = hint
+                if targets and resolve:
+                    ids = resolve(k, targets[0], ids)[:MAX_PAGES]
+                work.append((k, targets, ids))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    self.backoff(token, exc.headers.get("Retry-After"))
+                print("warm history HTTP", exc.code, flush=True)
+            except Exception as exc:  # noqa: BLE001 - isolate background work and log types only
+                print("warm history", type(exc).__name__, flush=True)
+        # Share the first pair across files before optional earlier baselines.
+        for index in range(2):
+            for page in range(MAX_PAGES + 1):
+                for (token, key, paths), targets, ids in work:
+                    if (
+                        index >= len(targets)
+                        or self.after.get(token, 0) > time.monotonic()
+                    ):
+                        continue
+                    a, b = targets[index]
+                    if page <= len(ids):
+                        scope = [ids[page - 1]] if page else []
+                        if self.remaining <= 0:
+                            return
+                        state = submit(
+                            token,
+                            {
+                                "fileKey": key,
+                                "paths": paths,
+                                "fromVersion": a,
+                                "toVersion": b,
+                                "nodeIds": scope,
+                            },
+                        )
+                        if state == "busy":
+                            return
+                        if state == "queued":
+                            self.remaining -= 1
+
+    def run(self, submit, resolve=None):
+        deadline = time.monotonic()
+        while True:
+            self.wake.wait(max(0, deadline - time.monotonic()))
+            self.wake.clear()
+            notified = time.monotonic() < deadline
+            if not notified:
+                deadline = time.monotonic() + INTERVAL
+            try:
+                self.tick(submit, notified, resolve)
+                print(
+                    "warm check",
+                    "hint" if notified else "timer",
+                    "calls",
+                    self.calls,
+                    "jobs",
+                    MAX_JOBS - self.remaining,
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate background work and log types only
+                print("warm check", type(exc).__name__, flush=True)

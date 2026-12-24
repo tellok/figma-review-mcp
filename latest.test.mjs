@@ -8,12 +8,13 @@ import {snapshotRequest} from './dist/src/snapshots.js';
 test('resolve latest before every lookup and pin pages', async t=>{
     const dir=mkdtempSync(tmpdir()+'/latest-');
     process.env.SNAPSHOT_SOCKET=dir+'/test.sock';
-    const reads=[];
+    const reads=[], signals=[];
     const server=createServer(async(req,res)=>{
         let text='';
         for await(const chunk of req) text+=chunk;
-        const {args}=JSON.parse(text);
-        reads.push(args.toVersion);
+        const {name,args}=JSON.parse(text);
+        if(name==="activity") signals.push(args);
+        else reads.push(args.toVersion);
         res.end(JSON.stringify({state:'ready',complete:true,snapshots:[
             {version:args.fromVersion},{version:args.toVersion}
         ]}));
@@ -24,13 +25,14 @@ test('resolve latest before every lookup and pin pages', async t=>{
     const call=(toVersion='latest',offset=0,name='figma_compare_versions')=>
         snapshotRequest(name,{fileKey:'abc',fromVersion:'1',toVersion,offset},'test');
     const head=id=>new Response(JSON.stringify({versions:[{id,created_at:'2026-01-01T00:00:00Z'}]}));
-    const responses=[head('2'),head('3'),head('3'),new Response('',{status:429}),head(42),new Response('{}')];
+    const responses=[head('2'),head('3'),head('3'),new Response('',{status:429,headers:{'Retry-After':'600'}}),head(42),new Response('{}')];
     globalThis.fetch=async()=>responses.shift();
     assert.equal((await call()).resolvedToVersion,'2');
     assert.equal((await call()).resolvedToVersion,'3');
     assert.equal((await call('latest',0,'figma_compare_result')).resolvedToVersion,'3');
     for(let i=0;i<4;i++)assert.equal((await call()).error,'latest_lookup_failed');
     assert.equal((await call('latest',2)).state,'error');
+    assert.deepEqual(signals,[{fileKey:'abc',retryAfter:'600'}]);
     assert.deepEqual(reads,['2','3','3']);
     assert.equal((await call('2',2,'figma_compare_result')).snapshots[1].version,'2');
 });
