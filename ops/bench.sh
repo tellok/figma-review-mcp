@@ -1,5 +1,5 @@
 set -eu
-cd /mnt/mmcblk1p3/appdata/figma-cache
+cd "${OP_ROOT:-/srv/openwrt-local}/appdata/figma-cache"
 umask 077
 d=$(mktemp -d "$PWD/review-bench.XXXXXX")
 echo "$d"
