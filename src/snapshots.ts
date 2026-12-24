@@ -1,4 +1,4 @@
-import { request } from "node:http";
+import { Agent, request } from "node:http";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
@@ -67,11 +67,15 @@ const definitions: Record<string, [string, z.AnyZodObject]> = {
   ],
 };
 
+const strictSchemas = Object.fromEntries(
+  Object.entries(definitions).map(([name, [, schema]]) => [name, schema.strict()]),
+);
+
 export const snapshotTools = process.env.SNAPSHOT_SOCKET
-  ? Object.entries(definitions).map(([name, [description, schema]]) => ({
+  ? Object.entries(definitions).map(([name, [description]]) => ({
       name,
       description,
-      inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3", $refStrategy: "none" }),
+      inputSchema: zodToJsonSchema(strictSchemas[name], { target: "openApi3", $refStrategy: "none" }),
     }))
   : [];
 
@@ -80,7 +84,7 @@ export async function snapshotRequest(
   args: unknown,
   token: string,
 ): Promise<unknown> {
-  const parsed = definitions[name][1].strict().parse(args);
+  const parsed = strictSchemas[name].parse(args);
   if (parsed.toVersion !== "latest") return rpc(name, parsed, token);
   // A changing target cannot safely address page N of a previous comparison.
   if (parsed.offset)
@@ -156,6 +160,8 @@ export async function activity(args: unknown, token: string) {
     await rpc("activity", args, token).catch(() => undefined);
 }
 
+const rpcAgent = new Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 4 });
+
 function rpc(
   name: string,
   args: unknown,
@@ -165,6 +171,7 @@ function rpc(
   return new Promise((resolve, reject) => {
     const req = request(
       {
+        agent: rpcAgent,
         socketPath: process.env.SNAPSHOT_SOCKET,
         path: "/rpc",
         method: "POST",

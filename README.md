@@ -23,6 +23,10 @@ Use a dedicated empty cache for each run. The harness expects a private disposab
 
 For a repeatable CPU test, mount the immutable snapshot cache read-only at /cache, an empty writable directory at /bench and ops/measure.py at /app/measure.py in a network-disabled worker container. Set SQLITE_TMPDIR=/bench and use the same two-CPU quota, 256 MiB limit, cached version directories and scope on both images. Run `python /app/measure.py BEFORE_DIR AFTER_DIR NODE_ID`. It times fresh indexing of the second raw file separately from comparison of the existing pinned indexes. CPU percentage includes child processes, with 100% representing one fully used core. Compare ordered row digests as well as counts. This excludes upstream download time.
 
+### Performance Gate
+
+Run `npm run test:perf` (or `python3 ops/perf_gate.py --scale standard --iterations 3`, add `--strict` for tight local budgets or `--scale quick` for fast smoke runs). The gate generates deterministic synthetic 54,611-node (~32 MiB) Figma snapshots without private fixtures, verifies `PRAGMA integrity_check` and bit-for-bit SHA-256 comparison digests, checks peak RSS, and fails non-zero if any stage regresses past the thresholds in `ops/perf_budgets.json`. GitHub Actions runs both unit tests and this performance gate via `.github/workflows/ci.yml`.
+
 ## Adaptive warming in 1.2.0
 
 The resident worker checks active files every five minutes and caches each active scope independently. Remove the old host timer and warming script. See the [worker guide](snapshot/README.md#resident-scheduling-in-120) for budgets, verification, cache compatibility and rollback.

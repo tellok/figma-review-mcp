@@ -1,0 +1,161 @@
+{
+  "version": "1.2.0-baseline",
+  "description": "Performance regression budgets and v1.2.0 reference timings on deterministic synthetic 54,611-node (~32 MiB) Figma snapshots.",
+  "scales": {
+    "standard": {
+      "pages": 10,
+      "framesPerPage": 20,
+      "groupsPerFrame": 16,
+      "leavesPerGroup": 16,
+      "expectedNodes": 54611,
+      "goldenDigests": {
+        "compare_sparse_shared": "956e85ebb9315b3c",
+        "compare_structural_shared": "01460f56ec82f1f0",
+        "compare_sparse_to_structural": "968533f044503746",
+        "compare_full_large_diff": "f15dd22e918691db",
+        "scoped_filter_from_pair": "796910956fdecba4"
+      },
+      "maxPeakRssMiB": 160.0,
+      "metrics": {
+        "full_index": {
+          "baselineMs": 1298.11,
+          "maxMs": 950.0,
+          "strictMaxMs": 650.0
+        },
+        "sparse_delta_index": {
+          "baselineMs": 2109.44,
+          "maxMs": 70.0,
+          "strictMaxMs": 35.0,
+          "minSpeedup": 30.0
+        },
+        "structural_delta_index": {
+          "baselineMs": 2492.67,
+          "maxMs": 85.0,
+          "strictMaxMs": 40.0,
+          "minSpeedup": 30.0
+        },
+        "compare_sparse_shared": {
+          "baselineMs": 126.87,
+          "maxMs": 20.0,
+          "strictMaxMs": 8.0,
+          "minSpeedup": 6.0
+        },
+        "compare_structural_shared": {
+          "baselineMs": 229.84,
+          "maxMs": 25.0,
+          "strictMaxMs": 10.0,
+          "minSpeedup": 9.0
+        },
+        "compare_sparse_to_structural": {
+          "baselineMs": 228.38,
+          "maxMs": 25.0,
+          "strictMaxMs": 10.0,
+          "minSpeedup": 9.0
+        },
+        "compare_full_large_diff": {
+          "baselineMs": 1137.63,
+          "maxMs": 200.0,
+          "strictMaxMs": 100.0,
+          "minSpeedup": 5.5
+        },
+        "scoped_filter_from_pair": {
+          "baselineMs": 125.02,
+          "maxMs": 25.0,
+          "strictMaxMs": 12.0,
+          "minSpeedup": 5.0
+        },
+        "aggregate_report_gz": {
+          "baselineMs": 346.18,
+          "maxMs": 90.0,
+          "strictMaxMs": 45.0,
+          "minSpeedup": 3.8
+        },
+        "warm_rpc_100x_encoded": {
+          "baselineMs": 227.56,
+          "maxMs": 20.0,
+          "strictMaxMs": 10.0,
+          "minSpeedup": 11.0
+        },
+        "incremental_pipeline_ms": {
+          "baselineMs": 5414.75,
+          "maxMs": 220.0,
+          "strictMaxMs": 100.0,
+          "minSpeedup": 25.0,
+          "strictMinSpeedup": 50.0
+        }
+      }
+    },
+    "quick": {
+      "pages": 8,
+      "framesPerPage": 10,
+      "groupsPerFrame": 8,
+      "leavesPerGroup": 8,
+      "expectedNodes": 5849,
+      "goldenDigests": {
+        "compare_sparse_shared": "ca6e0d7575c83f36",
+        "compare_structural_shared": "937cb0764ecdc272",
+        "compare_sparse_to_structural": "53dc72d3c36bb30c",
+        "compare_full_large_diff": "fc45cc977e11af71",
+        "scoped_filter_from_pair": "0aad40a5b03af744"
+      },
+      "maxPeakRssMiB": 128.0,
+      "metrics": {
+        "full_index": {
+          "baselineMs": 177.42,
+          "maxMs": 160.0,
+          "strictMaxMs": 100.0
+        },
+        "sparse_delta_index": {
+          "baselineMs": 219.34,
+          "maxMs": 25.0,
+          "strictMaxMs": 12.0
+        },
+        "structural_delta_index": {
+          "baselineMs": 257.50,
+          "maxMs": 30.0,
+          "strictMaxMs": 15.0
+        },
+        "compare_sparse_shared": {
+          "baselineMs": 44.44,
+          "maxMs": 15.0,
+          "strictMaxMs": 6.0
+        },
+        "compare_structural_shared": {
+          "baselineMs": 53.08,
+          "maxMs": 15.0,
+          "strictMaxMs": 6.0
+        },
+        "compare_sparse_to_structural": {
+          "baselineMs": 60.27,
+          "maxMs": 15.0,
+          "strictMaxMs": 6.0
+        },
+        "compare_full_large_diff": {
+          "baselineMs": 317.11,
+          "maxMs": 50.0,
+          "strictMaxMs": 25.0
+        },
+        "scoped_filter_from_pair": {
+          "baselineMs": 38.17,
+          "maxMs": 15.0,
+          "strictMaxMs": 6.0
+        },
+        "aggregate_report_gz": {
+          "baselineMs": 41.72,
+          "maxMs": 25.0,
+          "strictMaxMs": 12.0
+        },
+        "warm_rpc_100x_encoded": {
+          "baselineMs": 150.07,
+          "maxMs": 15.0,
+          "strictMaxMs": 8.0
+        },
+        "incremental_pipeline_ms": {
+          "baselineMs": 784.70,
+          "maxMs": 95.0,
+          "strictMaxMs": 45.0
+        }
+      }
+    }
+  }
+}

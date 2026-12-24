@@ -1,0 +1,69 @@
+name: CI & Performance Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    name: Unit & Contract Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install & test MCP TypeScript adapter
+        run: npm ci && npm test
+
+      - name: Build figscan & run worker unit tests
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/figscan snapshot/scanner/main.go
+          FIGSCAN=/tmp/figscan PYTHONPATH=snapshot python3 -m unittest -v snapshot/test_engine.py
+
+  perf-gate:
+    name: Performance Regression Gate
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build figscan
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/figscan snapshot/scanner/main.go
+
+      - name: Run performance regression gate (55k nodes / 32 MiB)
+        env:
+          FIGSCAN: /tmp/figscan
+        run: |
+          python3 ops/perf_gate.py \
+            --scale standard \
+            --iterations 3 \
+            --json-out perf-report.json \
+            --markdown-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf-report.json

@@ -14,18 +14,21 @@ import sqlite3
 import threading
 import time
 import urllib.error
-from collections import Counter
+from collections import Counter, OrderedDict
+from functools import lru_cache
 from pathlib import Path
 
 from aggregate import report
 from engine import (
     RESERVE,
+    _db_has_main_spans,
     attributes,
     brief,
     compare,
     connect,
     digest,
     encode,
+    lookup_pos_meta,
     snapshot,
 )
 from prewarm import Scheduler, retry_seconds
@@ -33,12 +36,133 @@ from prewarm import Scheduler, retry_seconds
 ROOT = Path("/cache")
 SOCKET = Path("/ipc/snapshot.sock")
 TTL = 7 * 86400
+UTIME_MIN_INTERVAL = 60.0
 jobs = {}
 scheduler = Scheduler() if os.getenv("FIGMA_PREWARM", "1") != "0" else None
 tickets = {}
 streams = Counter()
 pending = queue.Queue(maxsize=8)
 lock = threading.RLock()
+
+_RE_NS = re.compile(r"[0-9a-f]{64}")
+_RE_VERDIR = re.compile(r"[0-9]+(?:[.]partial)?")
+_RE_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_RE_VER = re.compile(r"[0-9]{1,40}")
+_RE_NID = re.compile(r"[0-9I:;_-]{1,160}")
+
+
+class _BoundedLRU:
+    __slots__ = ("_cap", "_data")
+
+    def __init__(self, cap):
+        self._cap = cap
+        self._data = OrderedDict()
+
+    def get(self, key):
+        val = self._data.get(key)
+        if val is not None:
+            self._data.move_to_end(key)
+        return val
+
+    def put(self, key, val):
+        self._data[key] = val
+        self._data.move_to_end(key)
+        if len(self._data) > self._cap:
+            self._data.popitem(last=False)
+
+
+_json_cache = _BoundedLRU(128)
+_page_cache = _BoundedLRU(256)
+_resp_cache = _BoundedLRU(256)
+_dep_cache = _BoundedLRU(512)
+_ro_conns = OrderedDict()
+
+
+def _get_ro_conn(db_path, st):
+    key = (str(db_path), st.st_ino, st.st_size, st.st_mtime_ns)
+    conn = _ro_conns.get(key)
+    if conn is not None:
+        _ro_conns.move_to_end(key)
+        return conn
+    conn = sqlite3.connect("file:" + str(db_path) + "?mode=ro", uri=True)
+    _ro_conns[key] = conn
+    if len(_ro_conns) > 4:
+        _, old = _ro_conns.popitem(last=False)
+        with contextlib.suppress(Exception):
+            old.close()
+    return conn
+
+
+@lru_cache(maxsize=64)
+def _token_digest(token):
+    return digest(token.encode())
+
+
+@lru_cache(maxsize=256)
+def _ns_name(token_hash, key, paths):
+    return digest(encode([token_hash, key, paths]))
+
+
+@lru_cache(maxsize=512)
+def _job_hash(ns, key, versions, paths, ids):
+    return digest(encode([ns, [key, list(versions), paths, list(ids)]]))
+
+
+def _stat_or_none(path):
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _touch_throttled(path, st=None, now=None):
+    """Avoid redundant utime syscalls during warm bursts (TTL is 7 days)."""
+    if st is None:
+        st = _stat_or_none(path)
+        if st is None:
+            return None
+    if now is None:
+        now = time.time()
+    if now - st.st_mtime >= UTIME_MIN_INTERVAL:
+        try:
+            os.utime(path, None)
+            return os.stat(path)
+        except OSError:
+            return st
+    return st
+
+
+def _read_json_cached(path, st=None):
+    if st is None:
+        st = os.stat(path)
+    ckey = (os.fspath(path), st.st_ino, st.st_size, st.st_mtime_ns)
+    cached = _json_cache.get(ckey)
+    if cached is not None:
+        return cached
+    with open(path, "rb") as f:
+        data = json.loads(f.read().decode())
+    _json_cache.put(ckey, data)
+    return data
+
+
+def _read_page_cached(db_path, st, offset, limit):
+    ckey = (str(db_path), st.st_ino, st.st_size, st.st_mtime_ns, offset, limit)
+    cached = _page_cache.get(ckey)
+    if cached is not None:
+        return cached
+    rows = []
+    size = 0
+    db = _get_ro_conn(db_path, st)
+    for (data,) in db.execute(
+        "SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
+        (offset, limit),
+    ):
+        if rows and size + len(data) > 48000:
+            break
+        rows.append(json.loads(data.decode()))
+        size += len(data)
+    _page_cache.put(ckey, rows)
+    return rows
 
 
 def cache_groups():
@@ -47,14 +171,14 @@ def cache_groups():
         if (
             root.is_symlink()
             or not root.is_dir()
-            or not re.fullmatch("[0-9a-f]{64}", root.name)
+            or not _RE_NS.fullmatch(root.name)
         ):
             continue
         results = {}
         for entry in root.iterdir():
             if entry.is_symlink():
                 continue
-            if entry.is_dir() and re.fullmatch(r"[0-9]+(?:[.]partial)?", entry.name):
+            if entry.is_dir() and _RE_VERDIR.fullmatch(entry.name):
                 yield (entry,)
             elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".tmp"):
                 results.setdefault(
@@ -65,6 +189,11 @@ def cache_groups():
 
 def remove_group(group):
     for entry in group:
+        if entry.suffix == ".db":
+            s = str(entry)
+            for k in [k for k in _ro_conns if k[0] == s]:
+                with contextlib.suppress(Exception):
+                    _ro_conns.pop(k).close()
         try:
             if entry.is_dir():
                 shutil.rmtree(entry)
@@ -72,6 +201,24 @@ def remove_group(group):
                 entry.unlink(missing_ok=True)
         except OSError as exc:
             print("eviction failed", exc.errno, flush=True)
+
+
+def _dep_versions(p):
+    st = _stat_or_none(p)
+    if st is None:
+        return ()
+    ckey = (str(p), st.st_ino, st.st_size, st.st_mtime_ns)
+    cached = _dep_cache.get(ckey)
+    if cached is not None:
+        return cached
+    try:
+        vers = tuple(
+            info["version"] for info in json.loads(p.read_bytes().decode())["snapshots"]
+        )
+    except (ValueError, KeyError, TypeError, OSError):
+        vers = ()
+    _dep_cache.put(ckey, vers)
+    return vers
 
 
 def reclaim(required=(), pressure=False):
@@ -85,13 +232,8 @@ def reclaim(required=(), pressure=False):
     for group in groups:
         for p in group:
             if p.suffix == ".json":
-                try:
-                    for info in json.loads(p.read_bytes())["snapshots"]:
-                        dependencies.setdefault(p.parent / info["version"], []).append(
-                            group
-                        )
-                except (ValueError, KeyError, TypeError, OSError):
-                    continue
+                for ver in _dep_versions(p):
+                    dependencies.setdefault(p.parent / ver, []).append(group)
     for group in groups:
         entry = group[0]
         if entry in pinned or protected.intersection(group) or not entry.exists():
@@ -139,7 +281,7 @@ def comparison(root, params, dirs, hits, started):
         if not reused:
             comparison(root, full, dirs, hits, started)
     elif (root / (job + ".db")).is_file() and (root / (job + ".json")).is_file():
-        return json.loads((root / (job + ".json")).read_bytes())
+        return json.loads((root / (job + ".json")).read_bytes().decode())
     temp = root / (job + ".tmp")
     temp.unlink(missing_ok=True)
     begin = time.monotonic()
@@ -149,7 +291,7 @@ def comparison(root, params, dirs, hits, started):
         compareMs=round((time.monotonic() - begin) * 1000),
         pairCacheHit=reused,
         filteredFromPair=bool(ids),
-        snapshots=[json.loads((p / "info.json").read_bytes()) for p in dirs],
+        snapshots=[json.loads((p / "info.json").read_bytes().decode()) for p in dirs],
         state="ready",
         jobId=job,
         initialSnapshotHits=hits,
@@ -164,7 +306,7 @@ def comparison(root, params, dirs, hits, started):
 def active_pages(identity, versions, ids):
     """Map nested reads to their containing pages on either cached side."""
     token, key, paths = identity
-    root = ROOT / digest(encode([digest(token.encode()), key, paths]))
+    root = ROOT / _ns_name(_token_digest(token), key, paths)
     pages = {}
     with lock:
         for v in reversed(versions):
@@ -172,14 +314,14 @@ def active_pages(identity, versions, ids):
             if not ids or not (path / "index.db").exists():
                 continue
             with contextlib.closing(connect(path)) as db:
+                spans_mode = _db_has_main_spans(db)
                 for nid in ids:
                     row = db.execute(
                         "SELECT id,parent FROM nodes WHERE id=?", (nid,)
                     ).fetchone()
                     while row and row[1] and row[1] != 1:
-                        row = db.execute(
-                            "SELECT id,parent FROM nodes WHERE pos=?", (row[1],)
-                        ).fetchone()
+                        meta = lookup_pos_meta(db, row[1], spans_mode)
+                        row = (meta[1], meta[0]) if meta else None
                     if row and row[1] == 1:
                         pages.setdefault(nid, []).append(row[0])
     return list(dict.fromkeys([p for nid in ids for p in pages.get(nid, [])] + ids))
@@ -221,7 +363,7 @@ def worker():
             key, versions, paths = params[:3]
             if len(params) > 4:
                 progress("summarizing")
-                result = json.loads((root / (job + ".json")).read_bytes())
+                result = json.loads((root / (job + ".json")).read_bytes().decode())
                 temp = root / (job + ".gz.tmp")
                 total = sum(result[k] for k in ("added", "modified", "removed"))
                 result["aggregate"] = report(
@@ -249,7 +391,9 @@ def worker():
                 result = comparison(root, params, dirs, hits, started)
             else:
                 result = {
-                    "snapshots": [json.loads((dirs[0] / "info.json").read_bytes())],
+                    "snapshots": [
+                        json.loads((dirs[0] / "info.json").read_bytes().decode())
+                    ],
                     "state": "ready",
                     "jobId": job,
                     "complete": True,
@@ -284,13 +428,23 @@ def worker():
 
 
 def expire():
+    if not tickets:
+        return
+    now = time.time()
     for k, (deadline, _) in list(tickets.items()):
-        if time.time() >= deadline:
+        if now >= deadline:
             tickets.pop(k, None)
 
 
 def valid(s, pattern):
-    if not isinstance(s, str) or not re.fullmatch(pattern, s):
+    if not isinstance(s, str):
+        raise ValueError("invalid input")
+    m = (
+        pattern.fullmatch(s)
+        if isinstance(pattern, re.Pattern)
+        else re.fullmatch(pattern, s)
+    )
+    if not m:
         raise ValueError("invalid input")
     return s
 
@@ -302,9 +456,10 @@ def dispatch(name, a, token, warm=False):
         if not entry:
             raise ValueError("expired ticket")
         p = entry[1]
-        os.utime(p.parent, None)
+        _touch_throttled(p.parent)
         offset = int(a.get("offset", 0))
-        if not 0 <= offset <= p.stat().st_size:
+        st_size = p.stat().st_size
+        if not 0 <= offset <= st_size:
             raise ValueError("offset")
         with p.open("rb") as f:
             f.seek(offset)
@@ -312,12 +467,13 @@ def dispatch(name, a, token, warm=False):
             return {
                 "offset": offset,
                 "nextOffset": f.tell(),
-                "eof": f.tell() == p.stat().st_size,
+                "eof": f.tell() == st_size,
                 "base64": base64.b64encode(chunk).decode(),
             }
-    key = valid(a.get("fileKey"), r"[A-Za-z0-9_-]{1,128}")
+    key = valid(a.get("fileKey"), _RE_KEY)
     paths = bool(a.get("paths", False))
-    root = ROOT / digest(encode([digest(token.encode()), key, paths]))
+    ns = _ns_name(_token_digest(token), key, paths)
+    root_s = os.fspath(ROOT) + "/" + ns
     if name == "activity":
         if scheduler:
             if "retryAfter" in a:
@@ -327,53 +483,60 @@ def dispatch(name, a, token, warm=False):
                     token, key, paths, a.get("nodeIds", [])[:32], a.get("head")
                 )
         return {"state": "ok"}
-    if root.exists() and not warm:
-        os.utime(root, None)
+    now = time.time()
+    if not warm:
+        st_root = _stat_or_none(root_s)
+        if st_root is not None:
+            _touch_throttled(root_s, st_root, now)
     if name in (
         "figma_prepare_snapshot",
         "figma_compare_versions",
         "figma_compare_result",
     ):
         keys = (
-            ["version"]
+            ("version",)
             if name == "figma_prepare_snapshot"
-            else ["fromVersion", "toVersion"]
+            else ("fromVersion", "toVersion")
         )
-        versions = [valid(a.get(k), r"[0-9]{1,40}") for k in keys]
-        ids = sorted({valid(i, r"[0-9I:;_-]{1,160}") for i in a.get("nodeIds", [])})
+        versions = tuple(valid(a.get(k), _RE_VER) for k in keys)
+        raw_ids = a.get("nodeIds")
+        ids = (
+            tuple(sorted({valid(i, _RE_NID) for i in raw_ids})) if raw_ids else ()
+        )
         if len(ids) > 32:
             raise ValueError("scope")
-        params = [key, versions, paths, ids]
         view = a.get("view", "page")
-        if (
-            view not in ("page", "summary", "export")
-            or not 1 <= a.get("limit", 10) <= 50
-            or a.get("offset", 0) < 0
-        ):
+        limit_val = a.get("limit", 10)
+        offset_val = a.get("offset", 0)
+        if view not in ("page", "summary", "export") or not 1 <= limit_val <= 50 or offset_val < 0:
             raise ValueError("page")
         if (
             scheduler
             and not warm
             and name != "figma_compare_result"
-            and not a.get("offset")
+            and not offset_val
         ):
-            scheduler.record(token, key, paths, ids, a.get("observedHead"))
-        job = digest(encode([root.name, params]))
-        status = root / (job + ".json")
-        cache_files = [status, *[root / v for v in versions]]
-        if len(versions) == 2:
-            cache_files.append(root / (job + ".db"))
-        if not all(p.exists() for p in cache_files):
+            scheduler.record(token, key, paths, list(ids), a.get("observedHead"))
+        job = _job_hash(ns, key, versions, paths, ids)
+        base_job = root_s + "/" + job
+        status_s = base_job + ".json"
+        vpath_s = [root_s + "/" + v for v in versions]
+        db_s = base_job + ".db" if len(versions) == 2 else None
+        st_status = _stat_or_none(status_s)
+        st_vers = [_stat_or_none(p) for p in vpath_s]
+        st_db = _stat_or_none(db_s) if db_s is not None else True
+        if st_status is None or any(s is None for s in st_vers) or st_db is None:
+            root = Path(root_s)
             if (
                 warm
                 and ids
-                and all((root / v / "info.json").exists() for v in versions)
+                and all(os.path.exists(p + "/info.json") for p in vpath_s)
             ):
                 # Stale/deleted scopes are valid if present on either side.
                 with contextlib.ExitStack() as stack:
                     trees = [
-                        stack.enter_context(contextlib.closing(connect(root / v)))
-                        for v in versions
+                        stack.enter_context(contextlib.closing(connect(Path(p))))
+                        for p in vpath_s
                     ]
                     if not any(
                         d.execute(
@@ -389,96 +552,101 @@ def dispatch(name, a, token, warm=False):
             if job not in jobs or jobs[job]["state"] == "failed":
                 if pending.full():
                     return {"state": "busy", "complete": False}
+                params = [key, list(versions), paths, list(ids)]
                 jobs[job] = {"state": "queued", "jobId": job, "complete": False}
                 pending.put_nowait((job, root, params, token, warm))
             return jobs.get(job, {"state": "queued", "jobId": job, "complete": False})
         if warm:
             return {"state": "ready"}
-        for p in cache_files:
-            os.utime(p, None)
-        result = json.loads(status.read_bytes())
-        if len(versions) == 2:
-            total = sum(result[k] for k in ("added", "modified", "removed"))
+        st_status = _touch_throttled(status_s, st_status, now)
+        for p, s in zip(vpath_s, st_vers):
+            _touch_throttled(p, s, now)
+        if db_s is not None:
+            st_db = _touch_throttled(db_s, st_db, now)
+
+        cached_meta = _read_json_cached(status_s, st_status)
+        if len(versions) != 2:
+            return dict(cached_meta)
+
+        total = (
+            cached_meta["added"] + cached_meta["modified"] + cached_meta["removed"]
+        )
+        if view != "page":
+            gz = Path(base_job + ".gz")
+            if "aggregate" not in cached_meta or not gz.exists():
+                if job not in jobs or (
+                    name == "figma_compare_versions"
+                    and jobs[job]["state"] == "failed"
+                ):
+                    if pending.full():
+                        return {"state": "busy", "complete": False}
+                    params = [key, list(versions), paths, list(ids)]
+                    jobs[job] = {"state": "queued", "jobId": job, "complete": False}
+                    pending.put_nowait(
+                        (job, Path(root_s), params + ["aggregate"], None, False)
+                    )
+                return jobs.get(
+                    job, {"state": "summarizing", "complete": False, "jobId": job}
+                )
+            result = dict(cached_meta)
             result.update(view=view, total=total, cacheHit=True)
-            if view != "page":
-                gz = root / (job + ".gz")
-                if "aggregate" not in result or not gz.exists():
-                    if job not in jobs or (
-                        name == "figma_compare_versions"
-                        and jobs[job]["state"] == "failed"
-                    ):
-                        if pending.full():
-                            return {"state": "busy", "complete": False}
-                        jobs[job] = {"state": "queued", "jobId": job, "complete": False}
-                        pending.put_nowait(
-                            (job, root, params + ["aggregate"], None, False)
-                        )
-                    return jobs.get(
-                        job, {"state": "summarizing", "complete": False, "jobId": job}
-                    )
-                info = result.pop("aggregate")
-                if view == "summary":
-                    return dict(
-                        result,
-                        summary=info,
-                        truncated=any(
-                            info[x]["truncated"] for x in ("byFrame", "byComponent")
-                        ),
-                    )
-                if len(tickets) >= 128:
-                    raise ValueError("ticket capacity")
-                ticket = secrets.token_urlsafe(32)
-                tickets[ticket] = (time.time() + 900, gz)
+            info = result.pop("aggregate")
+            if view == "summary":
                 return dict(
                     result,
-                    ticket=ticket,
-                    expiresIn=900,
-                    format="jsonl.gz",
-                    sha256=info["sha256"],
-                    bytes=info["bytes"],
-                    rows=info["rows"],
-                    truncated=False,
-                    transport="GET /snapshot with Bearer ticket over private worker socket or figma_download_snapshot(ticket, offset)",
+                    summary=info,
+                    truncated=any(
+                        info[x]["truncated"] for x in ("byFrame", "byComponent")
+                    ),
                 )
-            result.pop("aggregate", None)
-            offset = int(a.get("offset", 0))
-            limit = min(50, max(1, int(a.get("limit", 10))))
-            rows = []
-            size = 0
-            with contextlib.closing(
-                sqlite3.connect(
-                    "file:" + str(root / (job + ".db")) + "?mode=ro", uri=True
-                )
-            ) as db:
-                for (data,) in db.execute(
-                    "SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
-                    (offset, limit),
-                ):
-                    if rows and size + len(data) > 48000:
-                        break
-                    rows.append(json.loads(data))
-                    size += len(data)
-
-            result.update(
-                changes=rows,
-                offset=offset,
-                returned=len(rows),
-                limit=limit,
-                maxLimit=50,
-                pageBudgetBytes=48000,
-                truncated=len(rows) < total,
-                hasMore=offset + len(rows) < total,
-                nextOffset=offset + len(rows) if offset + len(rows) < total else None,
+            if len(tickets) >= 128:
+                raise ValueError("ticket capacity")
+            ticket = secrets.token_urlsafe(32)
+            tickets[ticket] = (time.time() + 900, gz)
+            return dict(
+                result,
+                ticket=ticket,
+                expiresIn=900,
+                format="jsonl.gz",
+                sha256=info["sha256"],
+                bytes=info["bytes"],
+                rows=info["rows"],
+                truncated=False,
+                transport="GET /snapshot with Bearer ticket over private worker socket or figma_download_snapshot(ticket, offset)",
             )
+
+        offset = int(offset_val)
+        limit = min(50, max(1, int(limit_val)))
+        rows = _read_page_cached(db_s, st_db, offset, limit)
+        result = dict(cached_meta)
+        result.pop("aggregate", None)
+        n_rows = len(rows)
+        has_more = offset + n_rows < total
+        result.update(
+            view=view,
+            total=total,
+            cacheHit=True,
+            changes=rows,
+            offset=offset,
+            returned=n_rows,
+            limit=limit,
+            maxLimit=50,
+            pageBudgetBytes=48000,
+            truncated=n_rows < total,
+            hasMore=has_more,
+            nextOffset=offset + n_rows if has_more else None,
+        )
         return result
-    version = valid(a.get("version"), r"[0-9]{1,40}")
-    path = root / version
-    if not path.is_dir():
+
+    version = valid(a.get("version"), _RE_VER)
+    path = Path(root_s) / version
+    st_dir = _stat_or_none(path)
+    if st_dir is None or not path.is_dir():
         return {"state": "not_found", "complete": False}
     if scheduler:
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
-    os.utime(path, None)
-    info = json.loads((path / "info.json").read_bytes())
+    _touch_throttled(path, st_dir, now)
+    info = _read_json_cached(path / "info.json")
     if name == "figma_get_snapshot_info":
         return dict(state="ready", **info)
     if name == "figma_download_snapshot":
@@ -498,24 +666,114 @@ def dispatch(name, a, token, warm=False):
         if not 1 <= len(ids) <= 32:
             raise ValueError("nodeIds")
         result = {}
+        # Track serialized JSON byte length incrementally (O(N) instead of O(N^2)).
+        budget = 2  # "{}"
         with (
             contextlib.closing(connect(path)) as db,
             (path / "file.json").open("rb") as raw,
         ):
+            # Single batch query instead of N separate lookups.
+            placeholders = ",".join("?" for _ in ids)
+            found = {
+                row["id"]: row
+                for row in db.execute(
+                    f"SELECT * FROM nodes WHERE id IN ({placeholders})", ids
+                )
+            }
             for nid in ids:
-                row = db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
-                result[nid] = (
+                row = found.get(nid)
+                val = (
                     {k: brief(v) for k, v in attributes(raw, row).items()}
                     if row
                     else None
                 )
-                if len(encode(result)) > 96000:
+                if nid not in result:
+                    entry_len = (
+                        len(encode(nid)) + 1 + len(encode(val)) + (1 if result else 0)
+                    )
+                    budget += entry_len
+                result[nid] = val
+                if budget > 96000:
                     return {"state": "reduce_batch", "complete": False}
         return {"version": version, "nodes": result}
     raise ValueError("tool")
 
 
+def _dispatch_encoded(name, a, token):
+    """Fast path for Handler.do_POST: caches encoded JSON bytes for immutable cached page/summary reads."""
+    if name == "figma_compare_result":
+        view = a.get("view", "page")
+        if view in ("page", "summary"):
+            key = a.get("fileKey")
+            fv = a.get("fromVersion")
+            tv = a.get("toVersion")
+            if (
+                isinstance(key, str)
+                and isinstance(fv, str)
+                and isinstance(tv, str)
+                and _RE_KEY.fullmatch(key)
+                and _RE_VER.fullmatch(fv)
+                and _RE_VER.fullmatch(tv)
+            ):
+                paths = bool(a.get("paths", False))
+                raw_ids = a.get("nodeIds")
+                if not raw_ids:
+                    ids = ()
+                elif len(raw_ids) <= 32 and all(
+                    isinstance(i, str) and _RE_NID.fullmatch(i) for i in raw_ids
+                ):
+                    ids = tuple(sorted(set(raw_ids)))
+                else:
+                    ids = None
+                offset = a.get("offset", 0)
+                limit = a.get("limit", 10)
+                if (
+                    ids is not None
+                    and type(offset) is int
+                    and type(limit) is int
+                    and 1 <= limit <= 50
+                    and offset >= 0
+                ):
+                    ns = _ns_name(_token_digest(token), key, paths)
+                    root_s = os.fspath(ROOT) + "/" + ns
+                    job = _job_hash(ns, key, (fv, tv), paths, ids)
+                    base_job = root_s + "/" + job
+                    st_status = _stat_or_none(base_job + ".json")
+                    st_db = _stat_or_none(base_job + ".db")
+                    if (
+                        st_status is not None
+                        and st_db is not None
+                        and os.path.exists(root_s + "/" + fv)
+                        and os.path.exists(root_s + "/" + tv)
+                        and (view != "summary" or os.path.exists(base_job + ".gz"))
+                    ):
+                        fast_key = (
+                            base_job,
+                            st_status.st_ino,
+                            st_status.st_size,
+                            st_status.st_mtime_ns,
+                            st_db.st_ino,
+                            st_db.st_size,
+                            st_db.st_mtime_ns,
+                            view,
+                            offset,
+                            limit,
+                        )
+                        hit = _resp_cache.get(fast_key)
+                        if hit is not None:
+                            return hit
+                        answer = dispatch(name, a, token)
+                        data = encode(answer)
+                        if answer.get("cacheHit"):
+                            _resp_cache.put(fast_key, (answer, data))
+                        return answer, data
+    answer = dispatch(name, a, token)
+    return answer, encode(answer)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
@@ -525,14 +783,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers["Content-Length"])
             if not 0 < length <= 16384:
                 raise ValueError("request size")
-            req = json.loads(self.rfile.read(length))
+            req = json.loads(self.rfile.read(length).decode())
             token = self.headers["X-Figma-Token"]
             if not token:
                 raise ValueError("missing token")
             with lock:
-                answer = dispatch(req["name"], req["args"], token)
+                answer, data = _dispatch_encoded(req["name"], req["args"], token)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             answer = {"state": "error", "error": type(err).__name__, "complete": False}
+            data = encode(answer)
         print(
             "rpc",
             answer.get("state", "ok"),
@@ -543,7 +802,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             round((time.monotonic() - start) * 1000),
             flush=True,
         )
-        data = encode(answer)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -557,7 +815,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             entry = tickets.get(auth[7:]) if auth.startswith("Bearer ") else None
             if self.path == "/snapshot" and entry:
                 version = entry[1] if entry[1].suffix == ".gz" else entry[1].parent
-                os.utime(version, None)
+                _touch_throttled(version)
                 streams[version] += 1
             else:
                 entry = None

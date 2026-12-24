@@ -1,5 +1,6 @@
 """Immutable, versioned snapshots. Never build a document tree in RAM."""
 
+import atexit
 import contextlib
 import gzip
 import hashlib
@@ -8,7 +9,9 @@ import multiprocessing
 import os
 import shutil
 import sqlite3
+import struct
 import subprocess
+import threading
 import time
 import urllib.request
 from array import array
@@ -20,15 +23,95 @@ RESERVE = 3 << 30
 MAX_FILE = 768 << 20
 CHUNK = 128 << 10
 
+_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+).encode
+
 
 def encode(obj):
-    return json.dumps(
-        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode()
+    return _JSON_ENCODE(obj).encode()
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class _FigscanClient:
+    """Persistent Go figscan serve helper: eliminates subprocess spawn and index reload overhead."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._bin = None
+
+    def _close_locked(self):
+        if self._proc is not None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+            self._bin = None
+
+    def close(self):
+        with self._lock:
+            self._close_locked()
+
+    def _ensure_locked(self):
+        binary = os.environ.get("FIGSCAN", "/app/figscan")
+        if (
+            self._proc is not None
+            and self._bin == binary
+            and self._proc.poll() is None
+        ):
+            return self._proc
+        self._close_locked()
+        self._proc = subprocess.Popen(
+            [binary, "serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env={"GOMAXPROCS": "2", "GOMEMLIMIT": "48MiB"},
+        )
+        self._bin = binary
+        return self._proc
+
+    def call(self, op, params):
+        payload = (
+            json.dumps({"op": op, "params": params}, separators=(",", ":")) + "\n"
+        ).encode()
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_locked()
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise BrokenPipeError("figscan serve closed")
+                    resp = json.loads(line.decode())
+                    return (
+                        bool(resp.get("ok")),
+                        int(resp.get("code", 1)),
+                        resp.get("result"),
+                        resp.get("error", ""),
+                    )
+                except (BrokenPipeError, OSError):
+                    self._close_locked()
+                    if attempt == 1:
+                        raise
+
+
+_figscan = _FigscanClient()
+atexit.register(_figscan.close)
+
+
+def _figscan_call(op, params):
+    return _figscan.call(op, params)
 
 
 def download(path, key, version, token, paths):
@@ -67,8 +150,18 @@ class NewBase(Exception):
     """The immutable index cannot represent this tree compactly."""
 
 
+_BIN_HDR = struct.Struct("<BBBBIIIQQQQIIII")  # 64 bytes
+
+
+def _read_exact(pipe, n):
+    data = pipe.read(n)
+    if len(data) != n:
+        return None
+    return data
+
+
 def index_file(raw, db, version, base=None):
-    """Pipe compact postorder records into a single SQLite transaction."""
+    """Pipe compact binary postorder records into a single SQLite transaction."""
     db.executescript("""
         PRAGMA journal_mode=OFF;
         PRAGMA synchronous=OFF;
@@ -78,71 +171,105 @@ def index_file(raw, db, version, base=None):
             parent INTEGER, name TEXT, kind TEXT, hash BLOB, start INTEGER,
             prefix_end INTEGER, suffix_start INTEGER, stop INTEGER, children BLOB);
     """)
+    use_sha = False
+    base_map = None
     if base:
+        row_h = base.execute("SELECT length(hash) FROM nodes LIMIT 1").fetchone()
+        use_sha = bool(row_h and row_h[0] == 32)
         size = base.execute("SELECT endpos FROM nodes WHERE pos=1").fetchone()[0]
         missing = -(1 << 63)
         shifts = array("q", [missing]) * (size + 1)
         shifts[0] = 0
         structural = False
+        layout_rows = []
         db.execute("CREATE TABLE shifts(pos INTEGER PRIMARY KEY, delta INTEGER)")
+        # Sequential scan once instead of N individual B-tree lookups.
+        base_map = {
+            r[0]: r[1:]
+            for r in base.execute(
+                "SELECT id,pos,endpos,parent,hash,start,prefix_end,suffix_start,stop FROM nodes"
+            )
+        }
     pages = []
     meta = None
     count = 0
 
     def rows(pipe):
         nonlocal meta, count, structural
-        for line in pipe:
-            record = json.loads(line)
-            if isinstance(record, dict):
-                meta = record
+        unpack = _BIN_HDR.unpack
+        read_exact = _read_exact
+        while True:
+            tag = pipe.read(1)
+            if not tag:
+                return
+            t = tag[0]
+            if t == 2:
+                raw_len = read_exact(pipe, 4)
+                if not raw_len:
+                    return
+                mlen = struct.unpack("<I", raw_len)[0]
+                mdata = read_exact(pipe, mlen)
+                if mdata:
+                    meta = json.loads(mdata.decode())
+                return
+            if t != 1:
+                return
+            hdr = read_exact(pipe, 63)
+            if not hdr:
                 return
             (
+                _,
+                hlen,
+                has_ch,
+                _,
                 pos,
                 last,
-                nid,
                 parent,
-                name,
-                kind,
-                checksum,
                 start,
                 left,
                 right,
                 end,
-                ids,
-            ) = record
+                id_len,
+                name_len,
+                kind_len,
+                ch_len,
+            ) = unpack(tag + hdr)
+            body = read_exact(pipe, hlen + id_len + name_len + kind_len + ch_len)
+            if body is None:
+                return
+            o = hlen
+            checksum = body[:o]
+            nid = body[o : o + id_len].decode()
+            o += id_len
+            name = body[o : o + name_len].decode()
+            o += name_len
+            kind = body[o : o + kind_len].decode()
+            o += kind_len
+            children = body[o:] if has_ch else None
+
             if parent == 1:
                 pages.append({"id": nid, "name": name, "nodes": last - pos + 1})
             count += 1
-            checksum = bytes.fromhex(checksum)
             if base:
-                prior = base.execute(
-                    """SELECT pos,endpos,parent,hash,start,prefix_end,suffix_start,stop
-                       FROM nodes WHERE id=?""",
-                    (nid,),
-                ).fetchone()
+                prior = base_map.get(nid)
                 shift = start - prior[4] if prior else 0
                 if not structural and (
                     not prior or prior[:3] != (pos, last, parent or None)
                 ):
-                    # Until the first structural edit, offsets alone suffice. The
-                    # scanner emits postorder, so previously seen positions may
-                    # have gaps where ancestors have not yet been emitted.
                     structural = True
-                    db.execute("""CREATE TABLE layout(pos INTEGER PRIMARY KEY,endpos INTEGER,
-                               id TEXT UNIQUE,parent INTEGER,basepos INTEGER,shift INTEGER)""")
-                    db.executemany(
-                        "INSERT INTO layout VALUES(?,?,?,?,?,?)",
-                        (
-                            (p, e, i, parent_pos, p, shifts[p])
-                            for p, e, i, parent_pos in base.execute(
-                                "SELECT pos,endpos,id,parent FROM nodes"
-                            )
-                            if shifts[p] != missing
-                        ),
+                    db.execute(
+                        """CREATE TABLE layout(pos INTEGER PRIMARY KEY,endpos INTEGER,
+                           id TEXT,parent INTEGER,basepos INTEGER,shift INTEGER)"""
+                    )
+                    layout_rows.extend(
+                        (p, e, i, parent_pos, p, shifts[p])
+                        for p, e, i, parent_pos in base.execute(
+                            "SELECT pos,endpos,id,parent FROM nodes"
+                        )
+                        if shifts[p] != missing
                     )
                 if structural:
-                    db.execute(
-                        "INSERT INTO layout VALUES(?,?,?,?,?,?)",
+                    layout_rows.append(
                         (
                             pos,
                             last,
@@ -150,7 +277,7 @@ def index_file(raw, db, version, base=None):
                             parent or None,
                             prior[0] if prior else None,
                             shift,
-                        ),
+                        )
                     )
                 else:
                     shifts[pos] = shift
@@ -174,16 +301,19 @@ def index_file(raw, db, version, base=None):
                 left,
                 right,
                 end,
-                encode(ids) if ids is not None else None,
+                children,
             )
 
+    cmd = [os.environ.get("FIGSCAN", "/app/figscan"), "--bin"]
+    if use_sha:
+        cmd.append("--sha256")
     with (
         raw.open("rb") as src,
         subprocess.Popen(
-            [os.environ.get("FIGSCAN", "/app/figscan")],
+            cmd,
             stdin=src,
             stdout=subprocess.PIPE,
-            env={"GOMAXPROCS": "2", "GOMEMLIMIT": "32MiB"},
+            env={"GOMAXPROCS": "2", "GOMEMLIMIT": "64MiB"},
         ) as proc,
     ):
         try:
@@ -199,7 +329,8 @@ def index_file(raw, db, version, base=None):
         if overrides > max(64, count // 3):
             raise NewBase
         if structural:
-            # Only IDs in layout belong to this version.
+            db.executemany("INSERT INTO layout VALUES(?,?,?,?,?,?)", layout_rows)
+            db.execute("CREATE UNIQUE INDEX layout_ids ON layout(id)")
             meta.update(indexMode="structural", reusedNodes=count - overrides)
         else:
             if count != size:
@@ -223,16 +354,20 @@ def index_file(raw, db, version, base=None):
 def attributes(raw, row):
     # Legacy v4 indexes remain readable until replaced.
     if "data" in row.keys():  # noqa: SIM118 - sqlite3.Row iterates values
-        return json.loads(row["data"])
+        d = row["data"]
+        return json.loads(d.decode() if isinstance(d, (bytes, bytearray)) else d)
     shift = row["displacement"] if "displacement" in row.keys() else 0  # noqa: SIM118
     raw.seek(row["start"] + shift)
     data = raw.read(row["prefix_end"] - row["start"])
     if row["suffix_start"] < row["stop"]:
         raw.seek(row["suffix_start"] + shift)
         data += raw.read(row["stop"] - row["suffix_start"])
-    node = json.loads(data)
+    node = json.loads(data.decode())
     if row["children"] is not None:
-        node["children"] = json.loads(row["children"])
+        ch = row["children"]
+        node["children"] = json.loads(
+            ch.decode() if isinstance(ch, (bytes, bytearray)) else ch
+        )
     return node
 
 
@@ -240,34 +375,95 @@ def build_index(tmp, version):
     """Link to one immutable full checkpoint, never to a chain of deltas."""
     raw = tmp / "file.json"
     index = tmp / "index.db"
+    index_idx = tmp / "index.idx"
     delta = tmp / "delta.db"
+    delta_idx = tmp / "delta.idx"
     bases = [
         v
         for v in tmp.parent.iterdir()
         if v.name.isdecimal() and (v / "index.db").is_file()
     ]
     if bases:
-        candidate = max(bases, key=lambda v: v.stat().st_mtime_ns) / "index.db"
-        try:
-            os.link(candidate, index)
-        except OSError:
-            pass
+        # Prefer full checkpoints (matching file.json + index.idx) for zero-parse memcmp skip.
+        full_bases = [
+            v
+            for v in bases
+            if (v / "index.idx").is_file() and not (v / "delta.db").exists()
+        ]
+        idx_bases = [v for v in bases if (v / "index.idx").is_file()]
+        if full_bases:
+            cand_dir = max(full_bases, key=lambda v: v.stat().st_mtime_ns)
+            use_base_raw = True
+        elif idx_bases:
+            cand_dir = max(idx_bases, key=lambda v: v.stat().st_mtime_ns)
+            use_base_raw = False
         else:
+            cand_dir = max(bases, key=lambda v: v.stat().st_mtime_ns)
+            use_base_raw = False
+
+        if (cand_dir / "index.idx").is_file():
             try:
-                with (
-                    contextlib.closing(sqlite3.connect(index)) as base,
-                    contextlib.closing(sqlite3.connect(delta)) as db,
-                ):
-                    if "start" not in {
-                        r[1] for r in base.execute("PRAGMA table_info(nodes)")
-                    }:
-                        raise NewBase
-                    return index_file(raw, db, version, base)
-            except NewBase:
-                index.unlink()
+                os.link(cand_dir / "index.db", index)
+                os.link(cand_dir / "index.idx", index_idx)
+            except OSError:
+                index.unlink(missing_ok=True)
+                index_idx.unlink(missing_ok=True)
+            else:
+                params = {
+                    "raw": str(raw),
+                    "outDb": str(delta),
+                    "deltaIdx": str(delta_idx),
+                    "baseIdx": str(cand_dir / "index.idx"),
+                    "version": version,
+                }
+                if use_base_raw and (cand_dir / "file.json").is_file():
+                    params["baseRaw"] = str(cand_dir / "file.json")
+                ok, code, res, err = _figscan_call("index", params)
+                if ok:
+                    return res
+                index.unlink(missing_ok=True)
+                index_idx.unlink(missing_ok=True)
                 delta.unlink(missing_ok=True)
-    with contextlib.closing(sqlite3.connect(index)) as db:
-        return index_file(raw, db, version)
+                delta_idx.unlink(missing_ok=True)
+                if code != 2:
+                    raise ValueError(err or "wrong version or incomplete file")
+        else:
+            # Legacy v5 checkpoint without index.idx
+            candidate = cand_dir / "index.db"
+            try:
+                os.link(candidate, index)
+            except OSError:
+                pass
+            else:
+                try:
+                    with (
+                        contextlib.closing(sqlite3.connect(index)) as base,
+                        contextlib.closing(sqlite3.connect(delta)) as db,
+                    ):
+                        if "start" not in {
+                            r[1] for r in base.execute("PRAGMA table_info(nodes)")
+                        }:
+                            raise NewBase
+                        return index_file(raw, db, version, base)
+                except NewBase:
+                    index.unlink(missing_ok=True)
+                    delta.unlink(missing_ok=True)
+
+    # Full index built directly in Go (writes both SQLite index.db and binary index.idx).
+    ok, _, res, err = _figscan_call(
+        "index",
+        {
+            "raw": str(raw),
+            "outDb": str(index),
+            "outIdx": str(index_idx),
+            "version": version,
+        },
+    )
+    if not ok:
+        index.unlink(missing_ok=True)
+        index_idx.unlink(missing_ok=True)
+        raise ValueError(err or "wrong version or incomplete file")
+    return res
 
 
 def snapshot(root, key, version, token, paths, progress):
@@ -311,6 +507,15 @@ def has_layout(db, schema):
     )
 
 
+def has_spans(db, schema):
+    return (
+        db.execute(
+            f"SELECT 1 FROM {schema}_edits.sqlite_master WHERE name='spans'"
+        ).fetchone()
+        is not None
+    )
+
+
 def overlay(db, path, schema, view):
     """Expose the same nodes to all readers, adjusting offsets only on lookup."""
     delta = path / "delta.db"
@@ -321,6 +526,27 @@ def overlay(db, path, schema, view):
     db.execute(
         f"ATTACH DATABASE ? AS {edits}", (delta.resolve().as_uri() + "?mode=ro",)
     )
+    if has_spans(db, schema):
+        db.execute(
+            f"""CREATE TEMP VIEW {view} AS
+            SELECT pos,endpos,id,parent,name,kind,hash,start,prefix_end,
+                   suffix_start,stop,children,0 AS displacement
+            FROM {edits}.nodes
+            UNION ALL
+            SELECT n.pos+(s.pos-s.base_pos) AS pos,
+                   n.endpos+(s.pos-s.base_pos) AS endpos,
+                   n.id,
+                   CASE WHEN n.pos=s.base_pos THEN s.root_parent
+                        ELSE n.parent+(s.pos-s.base_pos) END AS parent,
+                   n.name,n.kind,n.hash,n.start,n.prefix_end,
+                   n.suffix_start,n.stop,n.children,s.shift AS displacement
+            FROM {schema}.nodes n
+            JOIN {edits}.spans s ON s.base_pos=(
+                SELECT base_pos FROM {edits}.spans
+                WHERE base_pos<=n.pos ORDER BY base_pos DESC LIMIT 1
+            ) AND n.pos<=s.base_end"""
+        )
+        return
     fields = (
         "name",
         "kind",
@@ -335,16 +561,20 @@ def overlay(db, path, schema, view):
         f"CASE WHEN e.pos IS NULL THEN n.{k} ELSE e.{k} END AS {k}" for k in fields
     )
     if has_layout(db, schema):
-        db.execute(f"""CREATE TEMP VIEW {view} AS
+        db.execute(
+            f"""CREATE TEMP VIEW {view} AS
             SELECT l.pos,l.endpos,l.id,l.parent,{columns},
                    CASE WHEN e.pos IS NULL THEN l.shift ELSE 0 END AS displacement
             FROM {edits}.layout l LEFT JOIN {schema}.nodes n ON n.pos=l.basepos
-            LEFT JOIN {edits}.nodes e ON e.pos=l.pos""")
+            LEFT JOIN {edits}.nodes e ON e.pos=l.pos"""
+        )
         return
-    db.execute(f"""CREATE TEMP VIEW {view} AS SELECT n.pos,n.endpos,n.id,n.parent,{columns},
+    db.execute(
+        f"""CREATE TEMP VIEW {view} AS SELECT n.pos,n.endpos,n.id,n.parent,{columns},
       CASE WHEN e.pos IS NULL THEN COALESCE((SELECT delta FROM {edits}.shifts
           WHERE pos<=n.pos ORDER BY pos DESC LIMIT 1),0) ELSE 0 END AS displacement
-      FROM {schema}.nodes n LEFT JOIN {edits}.nodes e ON n.pos=e.pos""")
+      FROM {schema}.nodes n LEFT JOIN {edits}.nodes e ON n.pos=e.pos"""
+    )
 
 
 def connect(path):
@@ -355,8 +585,46 @@ def connect(path):
     return db
 
 
+def _db_has_main_spans(db):
+    edits = any(r[1] == "main_edits" for r in db.execute("PRAGMA database_list"))
+    return edits and has_spans(db, "main")
+
+
+def lookup_pos_meta(db, pos, spans_mode=None):
+    """O(log N) lookup of (parent, id, name) by pos, even on span-based structural deltas."""
+    if spans_mode is None:
+        spans_mode = _db_has_main_spans(db)
+    if not spans_mode:
+        return db.execute(
+            "SELECT parent,id,name FROM nodes WHERE pos=?", (pos,)
+        ).fetchone()
+    row = db.execute(
+        "SELECT parent,id,name FROM main_edits.nodes WHERE pos=?", (pos,)
+    ).fetchone()
+    if row is not None:
+        return row
+    sp = db.execute(
+        "SELECT pos,endpos,base_pos,root_parent FROM main_edits.spans WHERE pos<=? ORDER BY pos DESC LIMIT 1",
+        (pos,),
+    ).fetchone()
+    if sp is None or pos > sp[1]:
+        return None
+    bpos = sp[2] + (pos - sp[0])
+    base_row = db.execute(
+        "SELECT parent,id,name FROM main.nodes WHERE pos=?", (bpos,)
+    ).fetchone()
+    if base_row is None:
+        return None
+    parent = sp[3] if bpos == sp[2] else base_row[0] + (sp[0] - sp[2])
+    return (parent, base_row[1], base_row[2])
+
+
 def scope(db, ids):
     if not ids:
+        if _db_has_main_spans(db):
+            r = db.execute("SELECT endpos FROM main_edits.nodes WHERE pos=1").fetchone()
+            if r is not None:
+                return [(1, r[0])]
         return [(1, db.execute("SELECT endpos FROM nodes WHERE pos=1").fetchone()[0])]
     intervals = []
     for start, end in db.execute(
@@ -390,14 +658,13 @@ def candidates(db, ranges, shared):
                 f"SELECT pos FROM {schema}.nodes WHERE pos BETWEEN ?1 AND ?2"
                 for schema in sorted(edits)
             )
+            sql = (
+                f"SELECT n.id FROM ({query}) c JOIN main.nodes n ON n.pos=c.pos "
+                "ORDER BY c.pos"
+            )
             for interval in ranges[0]:
-                for (pos,) in db.execute(query + " ORDER BY pos", interval):
-                    yield (
-                        db.execute(
-                            "SELECT id FROM main.nodes WHERE pos=?", (pos,)
-                        ).fetchone()[0],
-                        False,
-                    )
+                for (nid,) in db.execute(sql, interval):
+                    yield (nid, False)
         return
     # Join physical tables to avoid SQLite materializing an entire nested view.
     for idx, (l, r) in enumerate([("main", "other"), ("other", "main")]):
@@ -438,11 +705,11 @@ def candidates(db, ranges, shared):
 
 
 def ancestors(db):
+    spans_mode = _db_has_main_spans(db)
+
     @lru_cache(maxsize=4096)
     def get(pos):
-        parent, nid, name = db.execute(
-            "SELECT parent,id,name FROM nodes WHERE pos=?", (pos,)
-        ).fetchone()
+        parent, nid, name = lookup_pos_meta(db, pos, spans_mode)
         return parent, [nid, name[:100]]
 
     return get
@@ -545,11 +812,14 @@ def differences(a, b, items):
 
 def filtered(source, ids):
     selected = set(ids)
+    needles = [f'"{nid}"'.encode() for nid in selected]
     with contextlib.closing(
         sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
     ) as db:
         for (data,) in db.execute("SELECT data FROM changes ORDER BY seq"):
-            item = json.loads(data)
+            if needles and not any(nd in data for nd in needles):
+                continue
+            item = json.loads(data.decode())
             if item["id"] in selected or any(
                 nid in selected
                 for side in ("before", "after")
@@ -560,16 +830,49 @@ def filtered(source, ids):
 
 
 def compare(a, b, dest, ids=(), source=None):
+    # Ultra-fast Go path when both versions have binary sidecar indexes.
+    has_idx = (a / "index.idx").is_file() and (b / "index.idx").is_file()
+    if source is not None and has_idx:
+        ok, code, res, err = _figscan_call(
+            "filter",
+            {
+                "a": str(a),
+                "b": str(b),
+                "source": str(source),
+                "out": str(dest),
+                "ids": list(ids),
+            },
+        )
+        if ok:
+            return res
+        if code == 3:
+            raise ValueError("unknown scope")
+        raise RuntimeError(err or "filter failed")
+    if source is None and has_idx:
+        ok, code, res, err = _figscan_call(
+            "diff",
+            {
+                "a": str(a),
+                "b": str(b),
+                "out": str(dest),
+                "ids": list(ids),
+            },
+        )
+        if ok:
+            return res
+        if code == 3:
+            raise ValueError("unknown scope")
+        raise RuntimeError(err or "diff failed")
+
+    # Optimized SQLite/Python fallback for legacy v4/v5 indexes without index.idx.
     db = connect(a)
-    db.execute(
-        "ATTACH DATABASE ? AS other", ("file:" + str(b / "index.db") + "?mode=ro",)
-    )
-    db.execute("PRAGMA other.cache_size=-4096")
-    overlay(db, b, "other", "rhs")
     right = connect(b)
     out = sqlite3.connect(dest)
     try:
-        out.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB)")
+        out.executescript(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; "
+            "CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB);"
+        )
         ranges = [scope(d, ids) for d in (db, right)]
         for i in ids:
             if not any(
@@ -581,11 +884,24 @@ def compare(a, b, dest, ids=(), source=None):
         coverage = [
             sum(end - start + 1 for start, end in intervals) for intervals in ranges
         ]
-        items = candidates(db, ranges, (a / "index.db").samefile(b / "index.db"))
-        rows = filtered(source, ids) if source else differences(a, b, items)
-        for kind, data in rows:
-            counts[kind] += 1
-            out.execute("INSERT INTO changes(data) VALUES (?)", (data,))
+        if source:
+            rows = filtered(source, ids)
+        else:
+            db.execute(
+                "ATTACH DATABASE ? AS other",
+                ("file:" + str(b / "index.db") + "?mode=ro",),
+            )
+            db.execute("PRAGMA other.cache_size=-4096")
+            overlay(db, b, "other", "rhs")
+            items = candidates(db, ranges, (a / "index.db").samefile(b / "index.db"))
+            rows = differences(a, b, items)
+
+        def emit():
+            for kind, data in rows:
+                counts[kind] += 1
+                yield (data,)
+
+        out.executemany("INSERT INTO changes(data) VALUES (?)", emit())
         out.commit()
         return dict(counts, coverage=coverage, scope=list(ids), complete=True)
     finally:
