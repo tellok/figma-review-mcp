@@ -1,10 +1,10 @@
-FROM node:20-bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM node:20-bookworm-slim AS build
 WORKDIR /app
-COPY package*.json ./
+COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
-COPY src ./src
+COPY src/snapshots.ts ./src/
 COPY index.ts tsconfig.json ./
-RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund && test -z "$(find node_modules -name '*.node' -print -quit)"
 
 FROM node:20-bookworm-slim
 WORKDIR /app

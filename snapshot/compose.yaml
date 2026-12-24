@@ -1,7 +1,7 @@
 name: figma-snapshots
 services:
   worker:
-    image: local/figma-review-worker:1.2.0
+    image: local/figma-review-worker:1.2.1
     pull_policy: never
     restart: unless-stopped
     mem_limit: 256m

@@ -2,6 +2,7 @@
 !engine.py
 !service.py
 !scanner/
+scanner/*
 !scanner/main.go
 !prewarm.py
 !aggregate.py

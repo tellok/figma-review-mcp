@@ -9,9 +9,9 @@ The scanner hashes each node's own fields plus its ordered child IDs. SQL matche
 Build on a machine of the target architecture, then transfer the images with docker save and docker load. From the repository root run
 
 ```sh
-docker build -t local/figma-review-mcp:1.2.0 .
-docker build -t local/figma-review-worker:1.2.0 snapshot
-docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1.2.0 python -m unittest test_engine
+docker build -t local/figma-review-mcp:1.2.1 .
+docker build -t local/figma-review-worker:1.2.1 snapshot
+docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1.2.1 python -m unittest test_engine
 ```
 
 Place compose.yaml on a persistent, private data volume. Run these commands in its directory on the target.

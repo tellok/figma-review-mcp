@@ -1,0 +1,102 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate release version and run adapter tests
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+          grep -F "version: \"${GITHUB_REF_NAME#v}\"" index.ts
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+      - name: Run worker tests against the built image
+        run: |
+          docker build -t worker-test snapshot
+          docker run --rm --network none -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" worker-test python -m unittest -v test_engine
+
+  images:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      mcp: ${{ steps.publish.outputs.mcp }}
+      worker: ${{ steps.publish.outputs.worker }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish and verify both platforms
+        id: publish
+        run: bash ops/publish-images.sh
+      - if: always()
+        run: docker logout ghcr.io
+
+  release:
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish verified references and generated changes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          MCP: ${{ needs.images.outputs.mcp }}
+          WORKER: ${{ needs.images.outputs.worker }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          for digest in "$MCP" "$WORKER"; do
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          if gh release view "$tag" --json body -q .body >published.md; then
+            grep -Fq "$MCP" published.md && grep -Fq "$WORKER" published.md || exit 1
+            echo "Already published with these digests"
+            exit 0
+          fi
+          {
+            echo "Commit $GITHUB_SHA"
+            echo
+            echo 'Verified platforms: linux/amd64 and linux/arm64'
+            echo
+            echo '| Image | Manifest digest |'
+            echo '| --- | --- |'
+            echo "| ghcr.io/tellok/figma-review-mcp:$tag | $MCP |"
+            echo "| ghcr.io/tellok/figma-review-worker:$tag | $WORKER |"
+            echo
+            echo 'Authenticate to GHCR with package read access when required. Remove --platform linux/arm64 to use the host platform.'
+            echo
+            echo '```sh'
+            echo "docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-mcp@$MCP"
+            echo "docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-worker@$WORKER"
+            echo '```'
+            echo
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body
+            echo
+            echo '### Commits'
+            gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '"- " + (.commit.message | split("\n")[0])'
+          } >notes.md
+          gh release create "$tag" --verify-tag --title "Figma Review MCP $tag" --notes-file notes.md

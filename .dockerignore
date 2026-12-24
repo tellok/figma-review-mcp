@@ -1,5 +1,8 @@
-node_modules
-dist
-.git
-snapshot
-ops
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!index.ts
+!src/
+src/*
+!src/snapshots.ts
