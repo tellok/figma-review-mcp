@@ -37,7 +37,8 @@ else
   echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |
     "${run[@]}" -i "$ref" /app/figscan | tail -1 | jq -e '.version=="1"'
   if [[ "$ARCH" == amd64 ]]; then
-    "${run[@]}" --tmpfs /tmp --tmpfs /cache -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" "$ref" python -m unittest -v test_engine 2>&1 | tee "$dir/tests.log"
+    # Exercise chmod restrictions without root privileges and keep a live parent PID for cleanup tests.
+    "${run[@]}" --init --user "$(id -u):$(id -g)" --tmpfs /tmp --tmpfs /cache -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" "$ref" python -m unittest -v test_engine 2>&1 | tee "$dir/tests.log"
     grep -Eq '^Ran [1-9][0-9]* tests' "$dir/tests.log"
     grep -Fx OK "$dir/tests.log"
   fi
