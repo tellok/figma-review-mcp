@@ -49,6 +49,24 @@ def check(index, expected, sha):
     require(len(children) == 2 and platforms == expected, "Platform digest mismatch")
 
 
+def assemble(image, expected, source):
+    # Docker schema 2 child manifests are valid OCI descriptors. Keep their
+    # exact bytes and digests, and annotate only the new parent index.
+    index = json.loads(
+        docker(
+            "buildx",
+            "imagetools",
+            "create",
+            "--dry-run",
+            *[image + "@" + d for d in expected.values()],
+        )
+    )
+    index["mediaType"] = "application/vnd.oci.image.index.v1+json"
+    index["annotations"] = {"org.opencontainers.image.revision": source}
+    check(index, expected, source)
+    return index
+
+
 def deliver(component):
     image = "ghcr.io/tellok/figma-review-" + component
     ref = image + ":v" + VERSION
@@ -58,21 +76,26 @@ def deliver(component):
     }
     digest = lookup(ref)
     if not digest:
+        index = assemble(image, expected, SOURCE)
+        path = TEMP / f"{component}-index.json"
+        path.write_text(json.dumps(index, separators=(",", ":")))
         subprocess.run(
             [
-                "docker",
-                "buildx",
-                "imagetools",
-                "create",
-                "--tag",
+                "oras",
+                "manifest",
+                "push",
+                "--media-type",
+                index["mediaType"],
                 ref,
-                "--annotation",
-                "index:org.opencontainers.image.revision=" + SOURCE,
-                *[image + "@" + d for d in expected.values()],
+                str(path),
             ],
             check=True,
         )
         digest = lookup(ref)
+        require(
+            digest == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+            "Index upload mismatch",
+        )
     require(digest, "Missing index")
     index = json.loads(
         docker("buildx", "imagetools", "inspect", image + "@" + digest, "--raw")
