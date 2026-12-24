@@ -4,6 +4,4 @@
 !scanner/
 !scanner/main.go
 !prewarm.py
-!review.py
-!preview.py
-!report.html
+!aggregate.py

@@ -1,6 +1,6 @@
 # Disk-backed Figma version comparison
 
-The review service uses a single worker. It downloads a pinned version from api.figma.com in 128 KiB blocks, decodes gzip incrementally, and saves each immutable response as file.json. A Go scanner reads that file with encoding/json/jsontext and streams compact rows to the Python SQLite writer. Each row retains the node ID, parent, preorder interval, name, type, child IDs in order, a SHA-256 digest and the offsets of the two byte ranges around the children array. It does not store a second copy of the node properties. Memory depends on the largest individual value, depth, child list and SQLite caches.
+The review service queues one job at a time. For large comparisons two spawned readers use independent read-only SQLite connections and bounded batches. Candidate order is preserved. It downloads a pinned version from api.figma.com in 128 KiB blocks, decodes gzip incrementally, and saves each immutable response as file.json. A Go scanner reads that file with encoding/json/jsontext and streams compact rows to the Python SQLite writer. Each row retains the node ID, parent, preorder interval, name, type, child IDs in order, a SHA-256 digest and the offsets of the two byte ranges around the children array. It does not store a second copy of the node properties. Memory depends on the largest individual value, depth, child list and SQLite caches.
 
 The scanner hashes each node's own fields plus its ordered child IDs. SQL matches nodes by stable ID, checks parent IDs and selects candidate differences in each requested subtree. For candidate modifications, the reader seeks to the two ranges, inserts the child IDs and compares normalized attributes. This ignores changes in wire formatting and object key order. Direct node reads use the same offsets. Legacy v4 rows are readable, but mixing old and new indexes requires additional normalization work. Never edit a cached raw file in place because it would invalidate offsets. Full snapshots never cross the MCP gateway during comparison.
 
@@ -9,9 +9,9 @@ The scanner hashes each node's own fields plus its ordered child IDs. SQL matche
 Build on a machine of the target architecture, then transfer the images with docker save and docker load. From the repository root run
 
 ```sh
-docker build -t local/figma-review-mcp:1.0.1 .
-docker build -t local/figma-review-worker:1 snapshot
-docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1 python -m unittest test_engine
+docker build -t local/figma-review-mcp:1.1.0 .
+docker build -t local/figma-review-worker:1.1.0 snapshot
+docker run --rm -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" local/figma-review-worker:1.1.0 python -m unittest test_engine
 ```
 
 Place compose.yaml on a persistent, private data volume. Run these commands in its directory on the target.
@@ -35,6 +35,12 @@ The default worker has a two-CPU quota and a 256 MiB memory limit including recl
 * figma_download_snapshot issues a bearer ticket for a cached version for 900 seconds. Never log or share it. Stream GET /snapshot with the Authorization Bearer header over the private Unix socket. Remote callers can use an authenticated SSH stream or repeat the MCP call with ticket and offset to read 48 KiB base64 chunks until eof. Verify byte count and SHA-256. The ticket expires on worker restart.
 
 The comparison covers the document tree returned by the REST API, including hidden nodes and child ordering. It excludes file metadata, external library definitions and comments. Changes are net changes between snapshots. A parent order change and a child insertion can both appear. Group related rows when reporting. Large field values have previews and digests. Optional paths can be expensive. With snapshot mode enabled, legacy get-file and get-file-nodes responses above 6 MiB are rejected.
+
+## Summary and export
+
+Keep the same versions, paths and nodeIds when switching views. Scope is part of the cache key. Pagination and view are independent of the job ID. A summary counts every row once per dimension using the new path, or the old path for removals. The nearest frame and nearest component, component set or instance include the node itself. Groups are keyed by node ID and name, with a null bucket for unassigned rows. Each list displays the top 30 with group count, remainingChanges and truncation. Totals cover the entire comparison. The first report pass also writes a gzip JSONL export. Each line is a stored change with the same bounded property summaries as a page. No raw design snapshots are included.
+
+Use the private socket download described in the project README or read base64 chunks via figma_download_snapshot with the export ticket and byte offset. Validate the compressed SHA256 and line count. The cache stores report and export alongside the comparison. Keep tickets and file contents out of logs. Timings are milliseconds for newly computed jobs. Older cached jobs may lack timings. Worker logs include stage, duration, cache status and error class.
 
 ## Incremental indexes and optional precomputation
 

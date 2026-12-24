@@ -1,8 +1,7 @@
 """Private Unix socket only. A bounded, single-worker queue keeps MCP calls short."""
 
 import base64
-import review
-import preview
+from aggregate import report
 import contextlib
 import http.server
 import json
@@ -55,7 +54,7 @@ def cache_groups():
                 continue
             if entry.is_dir() and re.fullmatch(r"[0-9]+(?:[.]partial)?", entry.name):
                 yield (entry,)
-            elif entry.is_file() and entry.suffix in (".json", ".db", ".tmp"):
+            elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".tmp"):
                 results.setdefault(
                     entry.stem if entry.suffix != ".tmp" else entry.name, []
                 ).append(entry)
@@ -77,6 +76,7 @@ def reclaim(required=(), pressure=False):
     """Called under lock by the single writer, before a download or between jobs."""
     expire()
     pinned = set(required) | set(streams) | {p.parent for _, p in tickets.values()}
+    protected = {p for _, p in tickets.values()} | set(streams)
     cutoff = time.time() - TTL
     groups = sorted(cache_groups(), key=lambda g: max(p.stat().st_mtime_ns for p in g))
     dependencies = {}
@@ -92,7 +92,7 @@ def reclaim(required=(), pressure=False):
                     continue
     for group in groups:
         entry = group[0]
-        if entry in pinned or not entry.exists():
+        if entry in pinned or protected.intersection(group) or not entry.exists():
             continue
         if pressure:
             if shutil.disk_usage(ROOT).free >= RESERVE:
@@ -102,7 +102,8 @@ def reclaim(required=(), pressure=False):
         remove_group(group)
         if entry in dependencies and not entry.exists():
             for result in dependencies[entry]:
-                remove_group(result)
+                if not protected.intersection(result):
+                    remove_group(result)
 
 
 def cleanup():
@@ -133,7 +134,11 @@ def worker():
         except queue.Empty:
             continue
 
+        started = time.monotonic()
+        stamps = {}
+
         def progress(stage, version=None, job=job):
+            stamps[stage] = time.monotonic()
             jobs[job] = {
                 "jobId": job,
                 "state": stage,
@@ -144,7 +149,23 @@ def worker():
 
         try:
             key, versions, paths, ids = params[:4]
-            extra = params[4] if len(params) > 4 else {}
+            if len(params) > 4:
+                progress("summarizing")
+                result = json.loads((root / (job + ".json")).read_bytes())
+                temp = root / (job + ".gz.tmp")
+                total = sum(result[k] for k in ("added", "modified", "removed"))
+                result["aggregate"] = report(
+                    [root / v for v in versions], root / (job + ".db"), temp, total
+                )
+                temp.replace(root / (job + ".gz"))
+                result["summaryMs"] = round((time.monotonic() - started) * 1000)
+                tmp = root / (job + ".json.tmp")
+                tmp.write_bytes(encode(result))
+                tmp.replace(root / (job + ".json"))
+                jobs.pop(job, None)
+                print("summary", job[:10], total, result["summaryMs"], flush=True)
+                continue
+            hits = [(root / v).exists() for v in versions]
             root.mkdir(exist_ok=True)
             os.utime(root, None)
             dirs = prepare(root, key, versions, token, paths, progress)
@@ -155,25 +176,22 @@ def worker():
                 progress("comparing")
                 temp = root / (job + ".tmp")
                 temp.unlink(missing_ok=True)
-                roots = extra.get("roots")
-                result.update(
-                    review.nodes(*dirs, temp, roots)
-                    if roots
-                    else compare(*dirs, temp, ids)
+                result.update(compare(*dirs, temp, ids))
+                result["compareMs"] = round(
+                    (time.monotonic() - stamps["comparing"]) * 1000
                 )
-                if extra.get("preview"):
-                    progress("rendering")
-                    result.update(
-                        preview.generate(
-                            key, token, dirs, temp, roots, result, extra.get("variants")
-                        )
-                    )
                 temp.replace(root / (job + ".db"))
-            result.update(state="ready", jobId=job, complete=True)
+            result.update(
+                state="ready",
+                jobId=job,
+                complete=True,
+                initialSnapshotHits=hits,
+                jobMs=round((time.monotonic() - started) * 1000),
+            )
             (root / (job + ".json.tmp")).write_bytes(encode(result))
             (root / (job + ".json.tmp")).replace(root / (job + ".json"))
             jobs.pop(job, None)
-            print(job[:10], "ready", flush=True)
+            print(job[:10], "ready", result["jobMs"], hits, flush=True)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             code = type(err).__name__
             if isinstance(err, urllib.error.HTTPError):
@@ -232,8 +250,6 @@ def dispatch(name, a, token):
         os.utime(root, None)
     if name in (
         "figma_prepare_snapshot",
-        "figma_compare_nodes",
-        "figma_generate_diff_preview",
         "figma_compare_versions",
         "figma_compare_result",
     ):
@@ -247,24 +263,13 @@ def dispatch(name, a, token):
         if len(ids) > 32:
             raise ValueError("scope")
         params = [key, versions, paths, ids]
-        if name in ("figma_compare_nodes", "figma_generate_diff_preview"):
-            roots = None
-            if name == "figma_compare_nodes" or "fromNodeId" in a or "toNodeId" in a:
-                roots = [
-                    valid(a.get(k), r"[0-9I:;_-]{1,160}")
-                    for k in ("fromNodeId", "toNodeId")
-                ]
-            params.append(
-                dict(
-                    roots=roots,
-                    preview=name == "figma_generate_diff_preview",
-                    revision=2,
-                )
-            )
-            if a.get("variants"):
-                if not roots or name != "figma_generate_diff_preview":
-                    raise ValueError("require roots")
-                params[-1]["variants"] = a["variants"]
+        view = a.get("view", "page")
+        if (
+            view not in ("page", "summary", "export")
+            or not 1 <= a.get("limit", 10) <= 50
+            or a.get("offset", 0) < 0
+        ):
+            raise ValueError("page")
         job = digest(encode([root.name, params]))
         status = root / (job + ".json")
         cache_files = [status, *[root / v for v in versions]]
@@ -283,7 +288,48 @@ def dispatch(name, a, token):
             os.utime(p, None)
         result = json.loads(status.read_bytes())
         if len(versions) == 2:
-            offset = max(0, int(a.get("offset", 0)))
+            total = sum(result[k] for k in ("added", "modified", "removed"))
+            result.update(view=view, total=total, cacheHit=True)
+            if view != "page":
+                gz = root / (job + ".gz")
+                if "aggregate" not in result or not gz.exists():
+                    if job not in jobs or (
+                        name == "figma_compare_versions"
+                        and jobs[job]["state"] == "failed"
+                    ):
+                        if pending.full():
+                            return {"state": "busy", "complete": False}
+                        jobs[job] = {"state": "queued", "jobId": job, "complete": False}
+                        pending.put_nowait((job, root, params + ["aggregate"], None))
+                    return jobs.get(
+                        job, {"state": "summarizing", "complete": False, "jobId": job}
+                    )
+                info = result.pop("aggregate")
+                if view == "summary":
+                    return dict(
+                        result,
+                        summary=info,
+                        truncated=any(
+                            info[x]["truncated"] for x in ("byFrame", "byComponent")
+                        ),
+                    )
+                if len(tickets) >= 128:
+                    raise ValueError("ticket capacity")
+                ticket = secrets.token_urlsafe(32)
+                tickets[ticket] = (time.time() + 900, gz)
+                return dict(
+                    result,
+                    ticket=ticket,
+                    expiresIn=900,
+                    format="jsonl.gz",
+                    sha256=info["sha256"],
+                    bytes=info["bytes"],
+                    rows=info["rows"],
+                    truncated=False,
+                    transport="GET /snapshot with Bearer ticket over private worker socket or figma_download_snapshot(ticket, offset)",
+                )
+            result.pop("aggregate", None)
+            offset = int(a.get("offset", 0))
             limit = min(50, max(1, int(a.get("limit", 10))))
             rows = []
             size = 0
@@ -292,16 +338,6 @@ def dispatch(name, a, token):
                     "file:" + str(root / (job + ".db")) + "?mode=ro", uri=True
                 )
             ) as db:
-                if name == "figma_generate_diff_preview":
-                    html = db.execute(
-                        "SELECT substr(html,?,32000) FROM report", (offset + 1,)
-                    ).fetchone()[0]
-                    end = offset + len(html)
-                    return dict(
-                        result,
-                        html=html,
-                        nextOffset=end if end < result["characters"] else None,
-                    )
                 for (data,) in db.execute(
                     "SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
                     (offset, limit),
@@ -310,9 +346,16 @@ def dispatch(name, a, token):
                         break
                     rows.append(json.loads(data))
                     size += len(data)
-            total = sum(result[k] for k in ("added", "modified", "removed"))
+
             result.update(
                 changes=rows,
+                offset=offset,
+                returned=len(rows),
+                limit=limit,
+                maxLimit=50,
+                pageBudgetBytes=48000,
+                truncated=len(rows) < total,
+                hasMore=offset + len(rows) < total,
                 nextOffset=offset + len(rows) if offset + len(rows) < total else None,
             )
         return result
@@ -363,6 +406,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        start = time.monotonic()
         try:
             length = int(self.headers["Content-Length"])
             if not 0 < length <= 16384:
@@ -375,6 +419,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 answer = dispatch(req["name"], req["args"], token)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             answer = {"state": "error", "error": type(err).__name__, "complete": False}
+        print(
+            "rpc",
+            answer.get("state", "ok"),
+            answer.get("error", "-"),
+            "cache",
+            answer.get("cacheHit", False),
+            "ms",
+            round((time.monotonic() - start) * 1000),
+            flush=True,
+        )
         data = encode(answer)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -388,7 +442,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             entry = tickets.get(auth[7:]) if auth.startswith("Bearer ") else None
             if self.path == "/snapshot" and entry:
-                version = entry[1].parent
+                version = entry[1] if entry[1].suffix == ".gz" else entry[1].parent
                 os.utime(version, None)
                 streams[version] += 1
             else:

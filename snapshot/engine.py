@@ -1,6 +1,10 @@
 """Immutable, versioned snapshots. Never build a document tree in RAM."""
 
 import contextlib
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+from itertools import batched
 import gzip
 import hashlib
 import json
@@ -70,7 +74,7 @@ def index_file(raw, db, version, base=None):
         PRAGMA synchronous=OFF;
         PRAGMA cache_size=-4096;
         PRAGMA temp_store=FILE;
-        CREATE TABLE nodes(pos INTEGER PRIMARY KEY, endpos INTEGER, id TEXT UNIQUE NOT NULL,
+        CREATE TABLE nodes(pos INTEGER PRIMARY KEY, endpos INTEGER, id TEXT NOT NULL,
             parent INTEGER, name TEXT, kind TEXT, hash BLOB, start INTEGER,
             prefix_end INTEGER, suffix_start INTEGER, stop INTEGER, children BLOB);
     """)
@@ -145,7 +149,7 @@ def index_file(raw, db, version, base=None):
             ["/app/figscan"],
             stdin=src,
             stdout=subprocess.PIPE,
-            env={"GOMAXPROCS": "1", "GOMEMLIMIT": "32MiB"},
+            env={"GOMAXPROCS": "2", "GOMEMLIMIT": "32MiB"},
         ) as proc,
     ):
         try:
@@ -165,6 +169,7 @@ def index_file(raw, db, version, base=None):
         )
         if db.total_changes > max(64, count // 3):
             raise NewBase
+    db.execute("CREATE UNIQUE INDEX node_ids ON nodes(id)")
     db.commit()
     return dict(meta, nodes=count, pages=pages)
 
@@ -232,10 +237,18 @@ def snapshot(root, key, version, token, paths, progress):
     try:
         progress("downloading", version)
         raw = tmp / "file.json"
+        started = time.monotonic()
         sha = download(raw, key, version, token, paths)
         progress("indexing", version)
+        indexing = time.monotonic()
         info = build_index(tmp, version)
-        info.update(sha256=sha, bytes=raw.stat().st_size, geometry=paths)
+        info.update(
+            downloadMs=round((indexing - started) * 1000),
+            indexMs=round((time.monotonic() - indexing) * 1000),
+            sha256=sha,
+            bytes=raw.stat().st_size,
+            geometry=paths,
+        )
         (tmp / "info.json").write_bytes(encode(info))
         tmp.rename(dest)
         return dest
@@ -351,16 +364,25 @@ def candidates(db, ranges, shared):
                 yield nid, moved
 
 
-def summary(db, row):
+def ancestors(db):
+    @lru_cache(maxsize=4096)
+    def get(pos):
+        parent, nid, name = db.execute(
+            "SELECT parent,id,name FROM nodes WHERE pos=?", (pos,)
+        ).fetchone()
+        return parent, [nid, name[:100]]
+
+    return get
+
+
+def summary(lookup, row):
     if row is None:
         return None
     path = []
     parent = row["parent"]
     while parent:
-        parent, nid, name = db.execute(
-            "SELECT parent,id,name FROM nodes WHERE pos=?", (parent,)
-        ).fetchone()
-        path.append([nid, name[:100]])
+        parent, part = lookup(parent)
+        path.append(part)
     return {"name": row["name"][:200], "type": row["kind"], "path": path[::-1]}
 
 
@@ -377,6 +399,77 @@ def brief(v):
     )
 
 
+class Reader:
+    def __init__(self, a, b):
+        self.dbs = [connect(p) for p in (a, b)]
+        self.files = [(p / "file.json").open("rb") for p in (a, b)]
+        self.lookup = [ancestors(d) for d in self.dbs]
+
+    def close(self):
+        for obj in self.files + self.dbs:
+            obj.close()
+
+    def batch(self, items):
+        results = []
+        for nid, moved in items:
+            old, new = [
+                d.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+                for d in self.dbs
+            ]
+            kind = "added" if not old else "removed" if not new else "modified"
+            item = {"id": nid, "change": kind}
+            if old and new:
+                u, v = attributes(self.files[0], old), attributes(self.files[1], new)
+                if not moved and encode(u) == encode(v):
+                    continue
+                item["fields"] = {
+                    k: [brief(u.get(k)), brief(v.get(k))]
+                    for k in sorted(u.keys() | v.keys())
+                    if k not in u or k not in v or u[k] != v[k]
+                }
+            item.update(
+                before=summary(self.lookup[0], old), after=summary(self.lookup[1], new)
+            )
+            results.append((kind, encode(item)))
+        return results
+
+
+def start_reader(a, b):
+    global reader
+    reader = Reader(a, b)
+
+
+def process_batch(items):
+    return reader.batch(items)
+
+
+def differences(a, b, items):
+    # Bound in-flight batches, preserve candidate order, and never fork the HTTP server.
+    batches = batched(items, 32)
+    first = list(next(batched(batches, 8), ()))
+    if len(first) < 8:
+        with contextlib.closing(Reader(a, b)) as local:
+            for batch in first:
+                yield from local.batch(batch)
+        return
+    with ProcessPoolExecutor(
+        max_workers=2,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=start_reader,
+        initargs=(a, b),
+    ) as pool:
+        from itertools import chain
+        from collections import deque
+
+        queue = deque()
+        for batch in chain(first, batches):
+            queue.append(pool.submit(process_batch, batch))
+            if len(queue) >= 4:
+                yield from queue.popleft().result()
+        while queue:
+            yield from queue.popleft().result()
+
+
 def compare(a, b, dest, ids=()):
     db = connect(a)
     db.execute(
@@ -386,7 +479,6 @@ def compare(a, b, dest, ids=()):
     overlay(db, b, "other", "rhs")
     right = connect(b)
     out = sqlite3.connect(dest)
-    files = contextlib.ExitStack()
     try:
         out.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB)")
         ranges = [scope(d, ids) for d in (db, right)]
@@ -396,41 +488,17 @@ def compare(a, b, dest, ids=()):
                 for d in (db, right)
             ):
                 raise ValueError("unknown scope")
-        sources = [files.enter_context((p / "file.json").open("rb")) for p in (a, b)]
         counts = {"added": 0, "removed": 0, "modified": 0}
         coverage = [
             sum(end - start + 1 for start, end in intervals) for intervals in ranges
         ]
-        for nid, moved in candidates(
-            db, ranges, (a / "index.db").samefile(b / "index.db")
-        ):
-            old, new = [
-                d.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
-                for d in (db, right)
-            ]
-            kind = "added" if not old else "removed" if not new else "modified"
-            item = {
-                "id": nid,
-                "change": kind,
-                "before": summary(db, old),
-                "after": summary(right, new),
-            }
-            if old and new:
-                u, v = attributes(sources[0], old), attributes(sources[1], new)
-                # Attribute order, JSON escapes and whitespace may differ on the wire.
-                if not moved and encode(u) == encode(v):
-                    continue
-                item["fields"] = {
-                    k: [brief(u.get(k)), brief(v.get(k))]
-                    for k in sorted(u.keys() | v.keys())
-                    if k not in u or k not in v or u[k] != v[k]
-                }
+        items = candidates(db, ranges, (a / "index.db").samefile(b / "index.db"))
+        for kind, data in differences(a, b, items):
             counts[kind] += 1
-            out.execute("INSERT INTO changes(data) VALUES (?)", (encode(item),))
+            out.execute("INSERT INTO changes(data) VALUES (?)", (data,))
         out.commit()
         return dict(counts, coverage=coverage, scope=list(ids), complete=True)
     finally:
-        files.close()
         db.close()
         right.close()
         out.close()

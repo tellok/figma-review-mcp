@@ -38,6 +38,17 @@ test('resolve latest before every lookup and pin pages', async t=>{
 test('gateway schemas can be flattened without losing argument types', async () => {
     process.env.SNAPSHOT_SOCKET='/ipc/snapshot.sock';
     const {snapshotTools}=await import('./dist/src/snapshots.js?schema');
-    assert.equal(snapshotTools.length,8);
+    assert.equal(snapshotTools.length,6);
     assert.ok(!JSON.stringify(snapshotTools).includes('"$ref"'));
+});
+
+test('version diff contract has bounded pages and an export mode', async () => {
+    process.env.SNAPSHOT_SOCKET='/ipc/snapshot.sock';
+    const {snapshotTools}=await import('./dist/src/snapshots.js?contract');
+    const names=snapshotTools.map(t=>t.name);
+    assert.deepEqual(names.sort(),['figma_compare_result','figma_compare_versions','figma_download_snapshot','figma_get_snapshot_info','figma_prepare_snapshot','figma_read_nodes']);
+    for (const {name,inputSchema} of snapshotTools.filter(t=>t.name.startsWith('figma_compare_'))) {
+        assert.equal(inputSchema.properties.limit.maximum,50,name);
+        assert.deepEqual(inputSchema.properties.view.enum,['page','summary','export']);
+    }
 });

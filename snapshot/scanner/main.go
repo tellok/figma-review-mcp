@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,10 +15,19 @@ import (
 	"os"
 )
 
+func readString(raw []byte, dst *string) error {
+	if len(raw) >= 2 && raw[0] == '"' && !bytes.ContainsRune(raw, '\\') {
+		*dst = string(raw[1 : len(raw)-1])
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 type scanner struct {
-	d     *jsontext.Decoder
-	out   *json.Encoder
-	count int
+	d       *jsontext.Decoder
+	out     *json.Encoder
+	count   int
+	buffers [513][]byte
 }
 
 func (s *scanner) expect(kind jsontext.Kind) error {
@@ -61,14 +71,15 @@ func (s *scanner) node(parent, depth int) (string, error) {
 	h := sha256.New()
 	sep := []byte{0}
 	var length [8]byte
+	buf := s.buffers[depth][:0]
 	for s.d.PeekKind() != '}' {
 		k, err := s.text()
 		if err != nil {
 			return "", err
 		}
 		binary.LittleEndian.PutUint64(length[:], uint64(len(k)))
-		h.Write(length[:])
-		h.Write([]byte(k))
+		buf = append(buf, length[:]...)
+		buf = append(buf, k...)
 		if k == "children" {
 			if err = s.expect('['); err != nil {
 				return "", err
@@ -87,26 +98,36 @@ func (s *scanner) node(parent, depth int) (string, error) {
 			}
 			right = s.d.InputOffset() - 1
 			ids, _ := json.Marshal(children)
-			h.Write(ids)
+			buf = append(buf, ids...)
 		} else {
 			value, err := s.d.ReadValue()
 			if err != nil {
 				return "", err
 			}
-			h.Write(value)
+			if len(value) > 4096 {
+				h.Write(buf)
+				buf = buf[:0]
+				h.Write(value)
+			} else {
+				buf = append(buf, value...)
+			}
 			switch k {
 			case "id":
-				err = json.Unmarshal(value, &id)
+				err = readString(value, &id)
 			case "name":
-				err = json.Unmarshal(value, &name)
+				err = readString(value, &name)
 			case "type":
-				err = json.Unmarshal(value, &kind)
+				err = readString(value, &kind)
 			}
 			if err != nil {
 				return "", err
 			}
 		}
-		h.Write(sep)
+		buf = append(buf, sep...)
+		if len(buf) > 4096 {
+			h.Write(buf)
+			buf = buf[:0]
+		}
 	}
 	if err := s.expect('}'); err != nil {
 		return "", err
@@ -119,6 +140,8 @@ func (s *scanner) node(parent, depth int) (string, error) {
 		left = end
 		right = end
 	}
+	h.Write(buf)
+	s.buffers[depth] = buf[:0]
 	err := s.out.Encode([]any{pos, s.count, id, parent, name, kind, hex.EncodeToString(h.Sum(nil)), start, left, right, end, children})
 	return id, err
 }

@@ -36,49 +36,6 @@ class TestSnapshot(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(dest / "index.db")) as db:
             return engine.index_file(raw, db, v)
 
-    def test_alternatives(self):
-        import review, preview
-
-        v = self.root / "1"
-        self.build(
-            "1",
-            node(
-                0,
-                node(1, node(3, text="</script>"), node(5)),
-                node(2, node(4, text="B")),
-            ),
-        )
-        path = self.root / "pairs"
-        roots = ["1", "2"]
-        result = review.nodes(v, v, path, roots)
-        self.assertEqual(result["coverage"], [3, 2])
-        self.assertEqual((result["removed"], result["added"]), (2, 1))
-        self.assertEqual(result["mode"], "same-snapshot")
-        result["snapshots"] = [{"lastModified": "2026-01-01T00:00:00Z"}] * 2
-        with patch.object(preview, "renders", return_value={}):
-            meta = preview.generate("file", "test", [v, v], path, roots, result)
-        with contextlib.closing(sqlite3.connect(path)) as db:
-            html = db.execute("select html from report").fetchone()[0]
-        self.assertIn(r"\u003c/script>", html)
-        self.assertEqual(meta["sha256"], engine.digest(html.encode()))
-        self.assertEqual(
-            review.nodes(v, v, self.root / "same", ["1", "1"])["modified"], 0
-        )
-        with self.assertRaises(ValueError):
-            review.nodes(v, v, self.root / "bad", ["1", "999"])
-
-    def test_review_tags(self):
-        import review
-
-        self.assertEqual(
-            review.classify({"absoluteBoundingBox": [{"x": 0}, {"x": 1}]}), ["moved"]
-        )
-        self.assertEqual(
-            review.classify({"absoluteBoundingBox": [{"width": 1}, {"width": 2}]}),
-            ["style"],
-        )
-        self.assertEqual(review.classify({"characters": ["a", "b"]}), ["text"])
-
     def test_deep_and_scoped(self):
         self.build("1", node(0, node(1, node(2, node(3, text="A"))), node(4)))
         self.build("2", node(0, node(1, node(2, node(3, text="B"))), node(4)))
@@ -342,3 +299,108 @@ class TestSnapshot(unittest.TestCase):
                 prewarm.run("file", ["1"], "secret", self.root)
             prewarm.run("file", ["1"], "secret", self.root)
             self.assertEqual(submit.call_count, 1)
+
+
+class ReportTests(unittest.TestCase):
+    def test_complete(self):
+        import gzip
+        from aggregate import report
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            versions = []
+            for version in ("1", "2"):
+                folder = root / version
+                folder.mkdir()
+                versions.append(folder)
+                raw = folder / "file.json"
+                children = [node(i, text=version) for i in range(10, 320)]
+                for child in children:
+                    child["type"] = "TEXT"
+                component = node(2, *children)
+                component["type"] = "INSTANCE"
+                raw.write_bytes(
+                    engine.encode(
+                        dict(version=version, document=node(0, node(1, component)))
+                    )
+                )
+                engine.build_index(folder, version)
+            db = root / "changes.db"
+            r = engine.compare(*versions, db)
+            self.assertEqual(r["modified"], 310)
+            path = root / "changes.gz"
+            stats = report(versions, db, path, 310)
+            self.assertEqual(stats["byFrame"]["items"][0]["count"], 310)
+            self.assertEqual(stats["byComponent"]["items"][0]["id"], "2")
+            self.assertEqual(stats["sha256"], engine.digest(path.read_bytes()))
+            with gzip.open(path) as f:
+                self.assertEqual(
+                    [json.loads(row)["id"] for row in f], list(map(str, range(10, 320)))
+                )
+
+    def test_cached_views(self):
+        import base64
+        import gzip
+        import time
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(service, "ROOT", Path(d)),
+            patch.object(service, "tickets", {}),
+        ):
+            root = Path(d) / engine.digest(
+                engine.encode([engine.digest(b"t"), "abc", False])
+            )
+            job = engine.digest(
+                engine.encode([root.name, ["abc", ["1", "2"], False, []]])
+            )
+            root.mkdir()
+            for v in ("1", "2"):
+                (root / v).mkdir()
+            row = engine.encode({"id": "1", "change": "added"})
+            with contextlib.closing(sqlite3.connect(root / (job + ".db"))) as db:
+                db.execute("create table changes(seq integer primary key,data blob)")
+                db.executemany("insert into changes(data) values(?)", [(row,)] * 53)
+                db.commit()
+            blob = gzip.compress((row + b"\n") * 53)
+            (root / (job + ".gz")).write_bytes(blob)
+            info = {
+                "state": "ready",
+                "complete": True,
+                "added": 53,
+                "removed": 0,
+                "modified": 0,
+                "aggregate": {
+                    "rows": 53,
+                    "sha256": engine.digest(blob),
+                    "bytes": len(blob),
+                    "byFrame": {"truncated": True},
+                    "byComponent": {"truncated": False},
+                },
+            }
+            (root / (job + ".json")).write_bytes(engine.encode(info))
+
+            def call(**kw):
+                return service.dispatch(
+                    "figma_compare_result",
+                    dict(fileKey="abc", fromVersion="1", toVersion="2", **kw),
+                    "t",
+                )
+
+            self.assertEqual(call()["returned"], 10)
+            self.assertEqual(call(limit=50)["nextOffset"], 50)
+            self.assertFalse(call(offset=50)["hasMore"])
+            with self.assertRaises(ValueError):
+                call(limit=1000)
+            self.assertTrue(call(view="summary")["truncated"])
+            export = call(view="export")
+            self.assertEqual(export["rows"], 53)
+            chunk = service.dispatch(
+                "figma_download_snapshot", {"ticket": export["ticket"]}, "t"
+            )
+            self.assertEqual(base64.b64decode(chunk["base64"]), blob)
+            service.tickets[export["ticket"]] = (time.time() - 1, root / (job + ".gz"))
+            with self.assertRaises(ValueError):
+                service.dispatch(
+                    "figma_download_snapshot", {"ticket": export["ticket"]}, "t"
+                )

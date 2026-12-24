@@ -88,7 +88,7 @@ async function rest(name: string, args: unknown) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 const server = new Server(
-  { name: "figma-review", version: "1.0.0" },
+  { name: "figma-review", version: "1.1.0" },
   { capabilities: { tools: {} } },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({

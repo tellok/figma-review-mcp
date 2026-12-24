@@ -31,44 +31,10 @@ const pair = {
     .optional()
     .describe("Optional subtree roots. Omit for the entire document."),
   offset,
-  limit: z.number().int().min(1).max(50).optional(),
+  limit: z.number().int().min(1).max(50).optional().describe("Page only: default 10, maximum 50, approximately 48 KB. Follow nextOffset."),
+  view: z.enum(["page", "summary", "export"]).optional().describe("Default page. summary covers every change. export issues a private gzip JSONL ticket for all rows."),
 };
-const nodeId = z.string().regex(/^[0-9I:;_-]{1,160}$/);
-const roots = { fromNodeId: nodeId, toNodeId: nodeId };
-const choice = z
-  .object({ id: nodeId, label: z.string().min(1).max(40) })
-  .strict();
-const variants = z
-  .object({
-    states: z.array(choice).max(3).optional(),
-    ticker: z
-      .object({ anchor: nodeId, items: z.array(choice).min(1).max(3) })
-      .strict()
-      .optional(),
-  })
-  .strict()
-  .optional()
-  .describe(
-    "Optional right-side render alternatives. States replace the whole card. Ticker items overlay the anchor inside the original right node. Comparisons always use the original roots.",
-  );
 const definitions: Record<string, [string, z.AnyZodObject]> = {
-  figma_compare_nodes: [
-    "Compare two subtrees in one file. Same version compares design alternatives. Different IDs use heuristic matching. Poll with pinned versions and follow nextOffset.",
-    z.object({ ...pair, ...roots }).omit({ nodeIds: true }),
-  ],
-  figma_generate_diff_preview: [
-    "Generate offline interactive HTML for two nodes or whole version changes. Poll until ready with pinned versions. Concatenate html strings using nextOffset until null. Use both node IDs or neither.",
-    z.object({
-      fileKey,
-      fromVersion: version,
-      toVersion: target,
-      paths,
-      offset,
-      variants,
-      fromNodeId: nodeId.optional(),
-      toNodeId: nodeId.optional(),
-    }),
-  ],
   figma_prepare_snapshot: [
     "Queue or check an immutable file snapshot and disk index.",
     z.object(snapshot),
@@ -78,11 +44,11 @@ const definitions: Record<string, [string, z.AnyZodObject]> = {
     z.object(snapshot),
   ],
   figma_compare_versions: [
-    "Compare recursively. For current changes pass toVersion=latest. Pin returned resolvedToVersion for polling and pagination. A lookup error never returns cached data.",
+    "Compare by stable ID. Use view=summary for totals by frame/component/type or export for all rows. Page limit 1-50 (default 10). For current changes pass toVersion=latest. Pin returned resolvedToVersion for polling and pagination. A lookup error never returns cached data.",
     z.object(pair),
   ],
   figma_compare_result: [
-    "Get status or changes. Pin numeric resolvedToVersion for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
+    "Reuse a comparison. view=summary counts all changes; export returns a private gzip JSONL ticket; page limit 1-50 (default 10). Pin numeric resolvedToVersion for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
     z.object(pair),
   ],
   figma_read_nodes: [
@@ -90,7 +56,7 @@ const definitions: Record<string, [string, z.AnyZodObject]> = {
     z.object({ ...snapshot, nodeIds }),
   ],
   figma_download_snapshot: [
-    "Issue a private 15-minute ticket for a cached version or read one bounded chunk using ticket and byte offset. Keep ticket secret.",
+    "Issue a private 15-minute ticket for a cached version or read one bounded snapshot or comparison export chunk using ticket and byte offset. Keep ticket secret.",
     z.object({
       fileKey: fileKey.optional(),
       version: version.optional(),
