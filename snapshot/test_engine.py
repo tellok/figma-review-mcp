@@ -2634,7 +2634,114 @@ engine.upgrade_version_dir(target, base_dir=base)
                 srv.shutdown()
                 srv.server_close()
 
+    def test_path_upgrade_lock_exception_safety_and_blocking_eagain(self):
+        """Regression for _PathUpgradeLock: OSError/BaseException in lock_path.exists()
+        must never leak _rlock; blocking=True on BlockingIOError/EAGAIN (including inode
+        replacement exhaustion) must raise and never allow __enter__ to run unlocked."""
+        import errno
+        import fcntl
+        import os
+        import threading
 
+        def assert_rlock_not_leaked(lk):
+            other_acquired = []
 
+            def probe():
+                ok = lk.acquire(blocking=False)
+                other_acquired.append(ok)
+                if ok:
+                    lk.release()
 
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=5)
+            self.assertEqual(other_acquired, [True])
+            self.assertEqual(lk._depth, 0)
+            self.assertIsNone(lk._fd)
 
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lk = engine._PathUpgradeLock(d)
+
+            # 1. lock_path.exists() raising OSError(EIO) -> suppressed for orig_stat, lock still works;
+            #    and if os.open also fails, _rlock is cleanly released (no leak).
+            orig_exists = Path.exists
+            orig_open = os.open
+
+            def fail_exists_eio(self_p):
+                if self_p == d / engine._UPGRADE_LOCK_FILE:
+                    raise OSError(errno.EIO, "simulated exists EIO")
+                return orig_exists(self_p)
+
+            def fail_open_eio(path, *args, **kwargs):
+                if Path(path) == d / engine._UPGRADE_LOCK_FILE:
+                    raise OSError(errno.EIO, "simulated open EIO")
+                return orig_open(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "exists", fail_exists_eio),
+                patch.object(os, "open", fail_open_eio),
+            ):
+                with self.assertRaises(OSError):
+                    lk.acquire(blocking=True)
+            assert_rlock_not_leaked(lk)
+
+            # 2. Unexpected BaseException inside lock_path.exists() -> _rlock still released!
+            def fail_exists_runtime(self_p):
+                if self_p == d / engine._UPGRADE_LOCK_FILE:
+                    raise RuntimeError("unexpected exists failure")
+                return orig_exists(self_p)
+
+            with patch.object(Path, "exists", fail_exists_runtime):
+                with self.assertRaises(RuntimeError):
+                    lk.acquire(blocking=True)
+            assert_rlock_not_leaked(lk)
+
+            # 3. blocking=True receiving BlockingIOError (from flock or inode-replacement EAGAIN):
+            #    MUST raise (never return False) and __enter__ MUST NOT enter body unlocked!
+            with patch.object(
+                fcntl,
+                "flock",
+                side_effect=BlockingIOError(errno.EAGAIN, "simulated EAGAIN"),
+            ):
+                with self.assertRaises(BlockingIOError):
+                    lk.acquire(blocking=True)
+                entered = False
+                with self.assertRaises(BlockingIOError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)
+                # blocking=False on BlockingIOError cleanly returns False.
+                self.assertFalse(lk.acquire(blocking=False))
+            assert_rlock_not_leaked(lk)
+
+            # 4. Inode-replacement loop exhausting 4 retries (raises OSError(EAGAIN) == BlockingIOError):
+            #    blocking=True MUST raise and __enter__ MUST NOT enter unlocked!
+            orig_stat = os.stat
+            fake_ino = {"n": 999999}
+
+            def mismatched_stat(path, *args, **kwargs):
+                st = orig_stat(path, *args, **kwargs)
+                if Path(path) == d / engine._UPGRADE_LOCK_FILE:
+                    fake_ino["n"] += 1
+                    return os.stat_result(
+                        (st.st_mode, fake_ino["n"], st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+                return st
+
+            with patch.object(os, "stat", mismatched_stat):
+                entered = False
+                with self.assertRaises(BlockingIOError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)
+                self.assertFalse(lk.acquire(blocking=False))
+            assert_rlock_not_leaked(lk)
+
+            # 5. __enter__ defensive guard if acquire(blocking=True) ever returns False.
+            with patch.object(lk, "acquire", return_value=False):
+                entered = False
+                with self.assertRaises(OSError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)

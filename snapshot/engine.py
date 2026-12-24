@@ -992,15 +992,16 @@ class _PathUpgradeLock:
         if self._depth > 0:
             self._depth += 1
             return True
-        lock_path = self._path / _UPGRADE_LOCK_FILE
-        orig_stat = None
-        if not lock_path.exists():
-            with contextlib.suppress(OSError):
-                orig_stat = self._path.stat()
-        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-        flock_flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
         fd = None
+        acquired = False
         try:
+            lock_path = self._path / _UPGRADE_LOCK_FILE
+            orig_stat = None
+            with contextlib.suppress(OSError):
+                if not lock_path.exists():
+                    orig_stat = self._path.stat()
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+            flock_flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
             for _ in range(4):
                 fd = os.open(lock_path, open_flags, 0o600)
                 fcntl.flock(fd, flock_flags)
@@ -1021,26 +1022,26 @@ class _PathUpgradeLock:
                     "lock file replaced concurrently",
                     os.fspath(lock_path),
                 )
-        except BlockingIOError:
-            if fd is not None:
+            if orig_stat is not None:
                 with contextlib.suppress(OSError):
-                    os.close(fd)
-            self._rlock.release()
-            return False
+                    os.utime(
+                        self._path,
+                        ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns),
+                    )
+            self._fd = fd
+            self._depth = 1
+            acquired = True
+            return True
         except OSError:
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            self._rlock.release()
             if not blocking:
                 return False
             raise
-        if orig_stat is not None:
-            with contextlib.suppress(OSError):
-                os.utime(self._path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
-        self._fd = fd
-        self._depth = 1
-        return True
+        finally:
+            if not acquired:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                self._rlock.release()
 
     def release(self):
         self._depth -= 1
@@ -1052,7 +1053,12 @@ class _PathUpgradeLock:
         self._rlock.release()
 
     def __enter__(self):
-        self.acquire(blocking=True)
+        if not self.acquire(blocking=True):
+            raise OSError(
+                errno.EAGAIN,
+                "failed to acquire upgrade lock",
+                os.fspath(self._path / _UPGRADE_LOCK_FILE),
+            )
         return self
 
     def __exit__(self, exc_type, exc, tb):
