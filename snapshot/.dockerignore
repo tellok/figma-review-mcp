@@ -3,6 +3,8 @@
 !service.py
 !scanner/
 scanner/*
-!scanner/main.go
+!scanner/go.mod
+!scanner/*.go
+scanner/*_test.go
 !prewarm.py
 !aggregate.py
