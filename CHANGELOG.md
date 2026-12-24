@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.2.2
+
+### Patch Changes
+
+- ce2f163: Publish the adapter and snapshot worker together for Linux AMD64 and ARM64. Verify each platform by its own digest and attach the release manifest with pinned pull commands.
+
 ## 1.2.1
 
 ### Patch Changes
