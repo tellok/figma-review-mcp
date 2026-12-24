@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"sync"
 )
 
 type parsedChangeMeta struct {
@@ -549,6 +550,13 @@ type aggParams struct {
 	Expected int    `json:"expected"`
 }
 
+var aggGzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
 func execAggregate(p aggParams) (map[string]any, error) {
 	va, vb, _, err := OpenVersionPairCached(p.DirA, p.DirB)
 	if err != nil {
@@ -577,10 +585,12 @@ func execAggregate(p aggParams) (map[string]any, error) {
 	defer outFile.Close()
 	bw := bufio.NewWriterSize(outFile, 128<<10)
 	hw := &hashingWriter{w: bw, h: sha256.New()}
-	gz, err := gzip.NewWriterLevel(hw, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	gz := aggGzipPool.Get().(*gzip.Writer)
+	gz.Reset(hw)
+	defer func() {
+		gz.Reset(io.Discard)
+		aggGzipPool.Put(gz)
+	}()
 
 	frames := make(map[groupKey]groupStat)
 	components := make(map[groupKey]groupStat)

@@ -917,55 +917,70 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         try:
             req_line = raw_req.rstrip(b"\r\n").decode("iso-8859-1")
+            self.requestline = req_line
             parts = req_line.split(" ")
-            if len(parts) != 3 or parts[2] != "HTTP/1.1":
-                return super().parse_request()
-            cmd, path, ver = parts
-            hdrs = {}
-            rfile = self.rfile
-            for _ in range(64):
-                line = rfile.readline(65537)
-                if line in (b"\r\n", b"\n", b""):
-                    break
-                if len(line) > 65536:
-                    self.send_error(431)
-                    return False
-                colon = line.find(b":")
-                if colon <= 0:
-                    return super().parse_request()
-                k = line[:colon].decode("iso-8859-1").strip().lower()
-                v = line[colon + 1 :].decode("iso-8859-1").strip()
-                hdrs[k] = v
-            else:
+        except Exception:  # noqa: BLE001 - safe before reading any header line from rfile
+            return super().parse_request()
+        if len(parts) != 3 or parts[2] != "HTTP/1.1":
+            return super().parse_request()
+        cmd, path, ver = parts
+        self.command = cmd
+        self.path = path
+        self.request_version = ver
+        hdrs = {}
+        rfile = self.rfile
+        for _ in range(64):
+            line = rfile.readline(65537)
+            if line in (b"\r\n", b"\n", b""):
+                break
+            if len(line) > 65536:
                 self.send_error(431)
                 return False
-            self.command = cmd
-            self.path = path
-            self.request_version = ver
-            self.headers = _FastHeaders(hdrs)
-            conn = hdrs.get("connection", "").lower()
-            self.close_connection = conn == "close"
-            return True
-        except Exception:  # noqa: BLE001 - fall back to stdlib parser on edge syntax
-            return super().parse_request()
+            colon = line.find(b":")
+            if colon <= 0:
+                self.send_error(400, "Bad header syntax")
+                return False
+            k = line[:colon].decode("iso-8859-1").strip().lower()
+            v = line[colon + 1 :].decode("iso-8859-1").strip()
+            if k in hdrs:
+                hdrs[k] = hdrs[k] + ", " + v
+            else:
+                hdrs[k] = v
+        else:
+            self.send_error(431)
+            return False
+        self.headers = _FastHeaders(hdrs)
+        conn_tokens = {
+            tok.strip().lower()
+            for tok in hdrs.get("connection", "").split(",")
+            if tok.strip()
+        }
+        self.close_connection = "close" in conn_tokens
+        return True
 
     def do_POST(self):
         start = time.monotonic()
+        body_read = False
         try:
             length = int(self.headers["Content-Length"])
             if not 0 < length <= 16384:
                 raise ValueError("request size")
-            req = json.loads(self.rfile.read(length).decode())
+            body = self.rfile.read(length)
+            body_read = len(body) == length
+            req = json.loads(body.decode())
             token = self.headers["X-Figma-Token"]
             if not token:
                 raise ValueError("missing token")
             with lock:
                 answer, data = _dispatch_encoded(req["name"], req["args"], token)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
+            if not body_read:
+                self.close_connection = True
             answer = {"state": "error", "error": type(err).__name__, "complete": False}
             data = encode(answer)
+        conn_hdr = "Connection: close\r\n" if self.close_connection else ""
         resp = (
-            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode(
+            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n{conn_hdr}\r\n".encode(
                 "ascii"
             )
             + data
