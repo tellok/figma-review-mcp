@@ -1,10 +1,10 @@
 {
-  "base": "c1d733c607e1f941aadfb98a772529aada8a9646",
+  "base": "2048f9d665d9e5b16cf147e0210056a1360cf53c",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.2.1",
-  "version": "1.2.2",
+  "old": "1.2.2",
+  "version": "1.2.3",
   "changesets": [
-    "verified-delivery"
+    "cyan-stars-ask"
   ],
   "bump": "patch",
   "images": [
