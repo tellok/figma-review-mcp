@@ -42,5 +42,9 @@ else
     grep -Fx OK "$dir/tests.log"
   fi
 fi
+# Existing digests were pulled and accepted again. Only new pushes need an archive.
+if [[ "${BUILD:-}" != true ]]; then
+  exit 0
+fi
 docker save "$ref" | gzip -n -1 > "$dir/image.tar.gz"
 jq --arg hash "sha256:$(sha256sum "$dir/image.tar.gz"|cut -d' ' -f1)" '.archiveHash=$hash' "$dir/verified.json" > "$dir/identity.json"
