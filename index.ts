@@ -97,7 +97,7 @@ async function rest(name: string, args: unknown) {
   return result;
 }
 const server = new Server(
-  { name: "figma-review", version: "1.2.3" },
+  { name: "figma-review", version: "1.2.4" },
   { capabilities: { tools: {} } },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
