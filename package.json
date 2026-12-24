@@ -7,9 +7,10 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "npm run build && node --test latest.test.mjs",
-    "test:worker": "python3 -c 'import os,subprocess,tempfile; exec(\"with tempfile.TemporaryDirectory() as d:\\n f=d+\\\"/figscan\\\"\\n subprocess.run([\\\"go\\\",\\\"build\\\",\\\"-trimpath\\\",\\\"-ldflags=-s -w\\\",\\\"-o\\\",f,\\\"snapshot/scanner/main.go\\\"],check=True,env=dict(os.environ,CGO_ENABLED=\\\"0\\\"))\\n subprocess.run([\\\"python3\\\",\\\"-m\\\",\\\"unittest\\\",\\\"-v\\\",\\\"snapshot/test_engine.py\\\"],check=True,env=dict(os.environ,FIGSCAN=f,PYTHONPATH=\\\"snapshot\\\"))\")'",
+    "test:worker": "python3 -c 'import os,subprocess,tempfile; exec(\"with tempfile.TemporaryDirectory() as d:\\n f=d+\\\"/figscan\\\"\\n subprocess.run([\\\"go\\\",\\\"build\\\",\\\"-trimpath\\\",\\\"-ldflags=-s -w\\\",\\\"-o\\\",f,\\\".\\\"],cwd=\\\"snapshot/scanner\\\",check=True,env=dict(os.environ,CGO_ENABLED=\\\"0\\\"))\\n subprocess.run([\\\"python3\\\",\\\"-m\\\",\\\"unittest\\\",\\\"-v\\\",\\\"snapshot/test_engine.py\\\"],check=True,env=dict(os.environ,FIGSCAN=f,PYTHONPATH=\\\"snapshot\\\"))\")'",
     "test:perf": "python3 ops/perf_gate.py --scale standard --iterations 3",
     "test:perf:quick": "python3 ops/perf_gate.py --scale quick --iterations 3",
+    "test:perf:ab": "python3 ops/perf_gate.py --scale standard --iterations 5 --ab-base 4cb8ce1c6656dc6882291a61e60a698c67e8b7ce",
     "test:all": "npm test && npm run test:worker && npm run test:perf"
   },
   "dependencies": {

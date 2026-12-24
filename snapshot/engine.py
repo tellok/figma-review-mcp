@@ -371,6 +371,265 @@ def attributes(raw, row):
     return node
 
 
+INDEX_FORMAT_VERSION = 2
+IDX_MAGIC = b"FGIDX002"
+DLT_MAGIC = b"FGDLT002"
+_UPGRADE_TMP_PREFIX = ".upgrade.tmp."
+_upgrade_locks_guard = threading.Lock()
+_upgrade_locks = {}
+
+
+def _auto_migrate_enabled():
+    return os.environ.get("FIGMA_AUTO_MIGRATE", "1") != "0"
+
+
+def _read_magic(path, size=8):
+    try:
+        with path.open("rb") as f:
+            return f.read(size)
+    except OSError:
+        return b""
+
+
+def has_current_idx(path):
+    """Return True iff path holds a complete, current-format (v2) sidecar index."""
+    idx = path / "index.idx"
+    if not idx.is_file() or _read_magic(idx) != IDX_MAGIC:
+        return False
+    if (path / "delta.db").exists():
+        dlt = path / "delta.idx"
+        if not dlt.is_file() or _read_magic(dlt) != DLT_MAGIC:
+            return False
+    return True
+
+
+def needs_upgrade(path):
+    """Return True if version directory is a legacy or incomplete cache upgradeable from file.json."""
+    return (
+        path.is_dir()
+        and (path / "file.json").is_file()
+        and (path / "index.db").is_file()
+        and not has_current_idx(path)
+    )
+
+
+def cleanup_upgrade_temps(path):
+    """Remove leftover crash-interrupted .upgrade.tmp.* directories inside a version directory."""
+    if not path.is_dir():
+        return 0
+    removed = 0
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.name.startswith(_UPGRADE_TMP_PREFIX):
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _get_upgrade_lock(path):
+    key = os.fspath(path.resolve())
+    with _upgrade_locks_guard:
+        lk = _upgrade_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _upgrade_locks[key] = lk
+        return lk
+
+
+def _version_from_dir(path):
+    info_path = path / "info.json"
+    if info_path.is_file():
+        try:
+            ver = json.loads(info_path.read_bytes().decode()).get("version")
+            if isinstance(ver, str) and ver:
+                return ver
+        except (ValueError, OSError):
+            pass
+    if path.name.isdecimal():
+        return path.name
+    return None
+
+
+def upgrade_version_dir(path, base_dir=None, min_free=None):
+    """Atomically and idempotently upgrade a legacy version dir from its local file.json.
+
+    - Never touches Figma API.
+    - Deduplicates concurrent upgrades of the same directory via per-path lock.
+    - Preserves existing hard-linked legacy deltas (os.replace creates new inodes).
+    - Leaves legacy cache intact and readable if upgrade fails or runs out of space.
+    - Preserves original directory mtime so background migration does not skew LRU TTL.
+    """
+    if has_current_idx(path):
+        return {"upgraded": False, "alreadyCurrent": True}
+    raw = path / "file.json"
+    if not raw.is_file() or not (path / "index.db").is_file():
+        return {"upgraded": False, "reason": "missing_source"}
+    if not os.access(path, os.W_OK):
+        return {"upgraded": False, "reason": "readonly"}
+
+    lk = _get_upgrade_lock(path)
+    with lk:
+        if has_current_idx(path):
+            return {"upgraded": False, "alreadyCurrent": True}
+        cleanup_upgrade_temps(path)
+        if not raw.is_file() or not (path / "index.db").is_file():
+            return {"upgraded": False, "reason": "missing_source"}
+        try:
+            orig_dir_stat = path.stat()
+            raw_size = raw.stat().st_size
+            free_bytes = shutil.disk_usage(path).free
+        except OSError as exc:
+            return {"upgraded": False, "reason": "stat_failed", "error": str(exc)}
+
+        need_free = max(min_free if min_free is not None else 0, raw_size + (8 << 20))
+        if free_bytes < need_free:
+            return {"upgraded": False, "reason": "low_disk"}
+
+        version = _version_from_dir(path)
+        if not version:
+            return {"upgraded": False, "reason": "unknown_version"}
+
+        is_delta = (path / "delta.db").exists()
+        stage = path / f"{_UPGRADE_TMP_PREFIX}{os.getpid()}.{threading.get_ident()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        try:
+            stage.mkdir()
+            started = time.monotonic()
+            res = None
+            built_as_delta = False
+
+            if is_delta:
+                # Try upgrading legacy delta against an already-current v2 full checkpoint.
+                cand = None
+                if (
+                    base_dir is not None
+                    and base_dir != path
+                    and has_current_idx(base_dir)
+                    and not (base_dir / "delta.db").exists()
+                ):
+                    cand = base_dir
+                elif path.parent.is_dir():
+                    full_v2 = [
+                        v
+                        for v in path.parent.iterdir()
+                        if v != path
+                        and v.is_dir()
+                        and v.name.isdecimal()
+                        and not (v / "delta.db").exists()
+                        and has_current_idx(v)
+                    ]
+                    if full_v2:
+                        cand = max(full_v2, key=lambda v: v.stat().st_mtime_ns)
+                if cand is not None:
+                    try:
+                        os.link(cand / "index.db", stage / "index.db")
+                        os.link(cand / "index.idx", stage / "index.idx")
+                    except OSError:
+                        (stage / "index.db").unlink(missing_ok=True)
+                        (stage / "index.idx").unlink(missing_ok=True)
+                    else:
+                        params = {
+                            "raw": str(raw),
+                            "outDb": str(stage / "delta.db"),
+                            "deltaIdx": str(stage / "delta.idx"),
+                            "baseIdx": str(cand / "index.idx"),
+                            "version": version,
+                        }
+                        if (cand / "file.json").is_file():
+                            params["baseRaw"] = str(cand / "file.json")
+                        ok, code, r, err = _figscan_call("index", params)
+                        if ok:
+                            res = r
+                            built_as_delta = True
+                        else:
+                            (stage / "index.db").unlink(missing_ok=True)
+                            (stage / "index.idx").unlink(missing_ok=True)
+                            (stage / "delta.db").unlink(missing_ok=True)
+                            (stage / "delta.idx").unlink(missing_ok=True)
+                            if code != 2:
+                                return {
+                                    "upgraded": False,
+                                    "reason": "index_failed",
+                                    "error": err,
+                                }
+
+            if res is None:
+                ok, _, r, err = _figscan_call(
+                    "index",
+                    {
+                        "raw": str(raw),
+                        "outDb": str(stage / "index.db"),
+                        "outIdx": str(stage / "index.idx"),
+                        "version": version,
+                    },
+                )
+                if not ok:
+                    return {"upgraded": False, "reason": "index_failed", "error": err}
+                res = r
+
+            # Atomic file swap: place index.idx / delta.idx LAST so has_current_idx()
+            # remains False until every file in the upgraded set is committed.
+            if built_as_delta:
+                (path / "delta.idx").unlink(missing_ok=True)
+                os.replace(stage / "delta.db", path / "delta.db")
+                os.replace(stage / "index.db", path / "index.db")
+                os.replace(stage / "index.idx", path / "index.idx")
+                os.replace(stage / "delta.idx", path / "delta.idx")
+            else:
+                os.replace(stage / "index.db", path / "index.db")
+                if is_delta:
+                    (path / "delta.db").unlink(missing_ok=True)
+                    (path / "delta.idx").unlink(missing_ok=True)
+                os.replace(stage / "index.idx", path / "index.idx")
+
+            # Update info.json with indexFormat=2 while preserving existing metadata.
+            info_path = path / "info.json"
+            existing = {}
+            if info_path.is_file():
+                with contextlib.suppress(ValueError, OSError):
+                    existing = json.loads(info_path.read_bytes().decode())
+            existing.update(
+                version=res.get("version", version),
+                lastModified=res.get("lastModified", existing.get("lastModified", "")),
+                indexMode=res.get("indexMode", "full"),
+                reusedNodes=res.get("reusedNodes", 0),
+                nodes=res.get("nodes", existing.get("nodes", 0)),
+                pages=res.get("pages", existing.get("pages", [])),
+                indexFormat=INDEX_FORMAT_VERSION,
+                upgradedFromLegacy=True,
+                upgradeMs=round((time.monotonic() - started) * 1000),
+            )
+            tmp_info = stage / "info.json"
+            tmp_info.write_bytes(encode(existing))
+            os.replace(tmp_info, info_path)
+            shutil.rmtree(stage, ignore_errors=True)
+
+            # Restore directory mtime AFTER stage removal so background upgrade does not distort LRU expiry.
+            with contextlib.suppress(OSError):
+                os.utime(path, ns=(orig_dir_stat.st_atime_ns, orig_dir_stat.st_mtime_ns))
+
+            return {
+                "upgraded": True,
+                "indexMode": res.get("indexMode", "full"),
+                "reusedNodes": res.get("reusedNodes", 0),
+                "upgradeMs": existing["upgradeMs"],
+            }
+        except OSError as exc:
+            return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+
+
 def build_index(tmp, version):
     """Link to one immutable full checkpoint, never to a chain of deltas."""
     raw = tmp / "file.json"
@@ -384,24 +643,45 @@ def build_index(tmp, version):
         if v.name.isdecimal() and (v / "index.db").is_file()
     ]
     if bases:
-        # Prefer full checkpoints (matching file.json + index.idx) for zero-parse memcmp skip.
-        full_bases = [
+        # Prefer current v2 full checkpoints (matching file.json + index.idx) for zero-parse memcmp skip.
+        full_v2 = [
             v
             for v in bases
-            if (v / "index.idx").is_file() and not (v / "delta.db").exists()
+            if has_current_idx(v) and not (v / "delta.db").exists()
         ]
-        idx_bases = [v for v in bases if (v / "index.idx").is_file()]
-        if full_bases:
-            cand_dir = max(full_bases, key=lambda v: v.stat().st_mtime_ns)
+        any_v2 = [v for v in bases if has_current_idx(v)]
+        cand_dir = None
+        use_base_raw = False
+        if full_v2:
+            cand_dir = max(full_v2, key=lambda v: v.stat().st_mtime_ns)
             use_base_raw = True
-        elif idx_bases:
-            cand_dir = max(idx_bases, key=lambda v: v.stat().st_mtime_ns)
+        elif any_v2:
+            cand_dir = max(any_v2, key=lambda v: v.stat().st_mtime_ns)
             use_base_raw = False
         else:
-            cand_dir = max(bases, key=lambda v: v.stat().st_mtime_ns)
-            use_base_raw = False
+            # No v2 base yet: try on-demand upgrading the newest writable legacy full checkpoint
+            # so this and all subsequent incremental builds run on the fast v2 path.
+            legacy_full = sorted(
+                (v for v in bases if not (v / "delta.db").exists()),
+                key=lambda v: v.stat().st_mtime_ns,
+                reverse=True,
+            )
+            legacy_order = legacy_full + sorted(
+                (v for v in bases if (v / "delta.db").exists()),
+                key=lambda v: v.stat().st_mtime_ns,
+                reverse=True,
+            )
+            cand_dir = legacy_order[0]
+            if _auto_migrate_enabled():
+                for v in legacy_order:
+                    if needs_upgrade(v):
+                        up = upgrade_version_dir(v)
+                        if up.get("upgraded") or up.get("alreadyCurrent"):
+                            cand_dir = v
+                            use_base_raw = not (v / "delta.db").exists()
+                            break
 
-        if (cand_dir / "index.idx").is_file():
+        if cand_dir is not None and has_current_idx(cand_dir):
             try:
                 os.link(cand_dir / "index.db", index)
                 os.link(cand_dir / "index.idx", index_idx)
@@ -420,6 +700,7 @@ def build_index(tmp, version):
                     params["baseRaw"] = str(cand_dir / "file.json")
                 ok, code, res, err = _figscan_call("index", params)
                 if ok:
+                    res["indexFormat"] = INDEX_FORMAT_VERSION
                     return res
                 index.unlink(missing_ok=True)
                 index_idx.unlink(missing_ok=True)
@@ -427,8 +708,8 @@ def build_index(tmp, version):
                 delta_idx.unlink(missing_ok=True)
                 if code != 2:
                     raise ValueError(err or "wrong version or incomplete file")
-        else:
-            # Legacy v5 checkpoint without index.idx
+        elif cand_dir is not None and not _auto_migrate_enabled():
+            # Explicit opt-out of auto-migration: keep legacy v5 incremental compatibility.
             candidate = cand_dir / "index.db"
             try:
                 os.link(candidate, index)
@@ -463,6 +744,7 @@ def build_index(tmp, version):
         index.unlink(missing_ok=True)
         index_idx.unlink(missing_ok=True)
         raise ValueError(err or "wrong version or incomplete file")
+    res["indexFormat"] = INDEX_FORMAT_VERSION
     return res
 
 
@@ -490,6 +772,7 @@ def snapshot(root, key, version, token, paths, progress):
             sha256=sha,
             bytes=raw.stat().st_size,
             geometry=paths,
+            indexFormat=info.get("indexFormat", INDEX_FORMAT_VERSION),
         )
         (tmp / "info.json").write_bytes(encode(info))
         tmp.rename(dest)
@@ -516,6 +799,15 @@ def has_spans(db, schema):
     )
 
 
+def has_offsets(db, schema):
+    return (
+        db.execute(
+            f"SELECT 1 FROM {schema}_edits.sqlite_master WHERE name='offsets'"
+        ).fetchone()
+        is not None
+    )
+
+
 def overlay(db, path, schema, view):
     """Expose the same nodes to all readers, adjusting offsets only on lookup."""
     delta = path / "delta.db"
@@ -526,7 +818,35 @@ def overlay(db, path, schema, view):
     db.execute(
         f"ATTACH DATABASE ? AS {edits}", (delta.resolve().as_uri() + "?mode=ro",)
     )
+    offsets = has_offsets(db, schema)
     if has_spans(db, schema):
+        if offsets:
+            db.execute(
+                f"""CREATE TEMP VIEW {view} AS
+                SELECT pos,endpos,id,parent,name,kind,hash,start,prefix_end,
+                       suffix_start,stop,children,0 AS displacement
+                FROM {edits}.nodes
+                UNION ALL
+                SELECT n.pos+(s.pos-s.base_pos) AS pos,
+                       n.endpos+(s.pos-s.base_pos) AS endpos,
+                       n.id,
+                       CASE WHEN n.pos=s.base_pos THEN s.root_parent
+                            ELSE n.parent+(s.pos-s.base_pos) END AS parent,
+                       n.name,n.kind,n.hash,
+                       COALESCE(o.start,n.start) AS start,
+                       COALESCE(o.prefix_end,n.prefix_end) AS prefix_end,
+                       COALESCE(o.suffix_start,n.suffix_start) AS suffix_start,
+                       COALESCE(o.stop,n.stop) AS stop,
+                       n.children,
+                       CASE WHEN o.pos IS NULL THEN s.shift ELSE 0 END AS displacement
+                FROM {schema}.nodes n
+                JOIN {edits}.spans s ON s.base_pos=(
+                    SELECT base_pos FROM {edits}.spans
+                    WHERE base_pos<=n.pos ORDER BY base_pos DESC LIMIT 1
+                ) AND n.pos<=s.base_end
+                LEFT JOIN {edits}.offsets o ON o.pos=n.pos+(s.pos-s.base_pos)"""
+            )
+            return
         db.execute(
             f"""CREATE TEMP VIEW {view} AS
             SELECT pos,endpos,id,parent,name,kind,hash,start,prefix_end,
@@ -567,6 +887,23 @@ def overlay(db, path, schema, view):
                    CASE WHEN e.pos IS NULL THEN l.shift ELSE 0 END AS displacement
             FROM {edits}.layout l LEFT JOIN {schema}.nodes n ON n.pos=l.basepos
             LEFT JOIN {edits}.nodes e ON e.pos=l.pos"""
+        )
+        return
+    if offsets:
+        db.execute(
+            f"""CREATE TEMP VIEW {view} AS SELECT n.pos,n.endpos,n.id,n.parent,
+          CASE WHEN e.pos IS NULL THEN n.name ELSE e.name END AS name,
+          CASE WHEN e.pos IS NULL THEN n.kind ELSE e.kind END AS kind,
+          CASE WHEN e.pos IS NULL THEN n.hash ELSE e.hash END AS hash,
+          CASE WHEN e.pos IS NOT NULL THEN e.start WHEN o.pos IS NOT NULL THEN o.start ELSE n.start END AS start,
+          CASE WHEN e.pos IS NOT NULL THEN e.prefix_end WHEN o.pos IS NOT NULL THEN o.prefix_end ELSE n.prefix_end END AS prefix_end,
+          CASE WHEN e.pos IS NOT NULL THEN e.suffix_start WHEN o.pos IS NOT NULL THEN o.suffix_start ELSE n.suffix_start END AS suffix_start,
+          CASE WHEN e.pos IS NOT NULL THEN e.stop WHEN o.pos IS NOT NULL THEN o.stop ELSE n.stop END AS stop,
+          CASE WHEN e.pos IS NULL THEN n.children ELSE e.children END AS children,
+          CASE WHEN e.pos IS NOT NULL OR o.pos IS NOT NULL THEN 0 ELSE COALESCE((SELECT delta FROM {edits}.shifts
+              WHERE pos<=n.pos ORDER BY pos DESC LIMIT 1),0) END AS displacement
+          FROM {schema}.nodes n LEFT JOIN {edits}.nodes e ON n.pos=e.pos
+          LEFT JOIN {edits}.offsets o ON n.pos=o.pos"""
         )
         return
     db.execute(
@@ -830,8 +1167,16 @@ def filtered(source, ids):
 
 
 def compare(a, b, dest, ids=(), source=None):
-    # Ultra-fast Go path when both versions have binary sidecar indexes.
-    has_idx = (a / "index.idx").is_file() and (b / "index.idx").is_file()
+    # On-demand upgrade of writable legacy directories (full checkpoints first so deltas link cleanly).
+    if _auto_migrate_enabled():
+        upgrade_targets = [d for d in (a, b) if needs_upgrade(d)]
+        if upgrade_targets:
+            upgrade_targets.sort(key=lambda d: (d / "delta.db").exists())
+            for d in upgrade_targets:
+                upgrade_version_dir(d)
+
+    # Ultra-fast Go path when both versions have current v2 binary sidecar indexes.
+    has_idx = has_current_idx(a) and has_current_idx(b)
     if source is not None and has_idx:
         ok, code, res, err = _figscan_call(
             "filter",

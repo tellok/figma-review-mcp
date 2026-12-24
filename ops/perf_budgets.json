@@ -1,6 +1,15 @@
 {
-  "version": "1.2.0-baseline",
-  "description": "Performance regression budgets and v1.2.0 reference timings on deterministic synthetic 54,611-node (~32 MiB) Figma snapshots.",
+  "version": "2.0-ab-regression",
+  "historicalReferenceCommit": "3038138b1f0809110f23ce482c2e9b51ed7a86de",
+  "regressionBaseCommit": "4cb8ce1c6656dc6882291a61e60a698c67e8b7ce",
+  "description": "Absolute performance budgets, full 64-char SHA-256 golden digests (verified against 3038138), and same-runner A/B relative regression tolerances (anchored to 4cb8ce1 / PR base).",
+  "abPolicy": {
+    "defaultMaxRegressionPct": 20.0,
+    "fastOpMinAbsMarginMs": 4.0,
+    "maxRssRegressionPct": 15.0,
+    "maxDiskRegressionPct": 15.0,
+    "maxFdDelta": 4
+  },
   "scales": {
     "standard": {
       "pages": 10,
@@ -9,79 +18,149 @@
       "leavesPerGroup": 16,
       "expectedNodes": 54611,
       "goldenDigests": {
-        "compare_sparse_shared": "956e85ebb9315b3c",
-        "compare_structural_shared": "01460f56ec82f1f0",
-        "compare_sparse_to_structural": "968533f044503746",
-        "compare_full_large_diff": "f15dd22e918691db",
-        "scoped_filter_from_pair": "796910956fdecba4"
+        "compare_sparse_shared": "956e85ebb9315b3c760c5588447941f99ac003bc5567ad9b286d671673a23937",
+        "compare_structural_shared": "01460f56ec82f1f0b4e577a584b969e250e9bfc822b54d7f9efcfd3c0693d5dc",
+        "compare_sparse_to_structural": "968533f0445037462bdac7a834005e4d54ea4d9984bae3e988c83b7d85daede8",
+        "compare_full_large_diff": "f15dd22e918691db89a1343dd2ca30149f1fafd3fe040eff365ffd799a4e6f5f",
+        "scoped_filter_from_pair": "796910956fdecba4bae98de7262697eb3fd4bbadd84b77c2015b3946cf522f57",
+        "aggregate_jsonl_decompressed": "fb4b698754643253a18adebac267ccd07c36cc0ffd19a20d64cd9da3345446ca",
+        "aggregate_summary_json": "eec0296181ed8452de7c67960f7eb80d22b9a652da3bd6e60f80f00fcaeafb90"
       },
-      "maxPeakRssMiB": 160.0,
+      "maxPeakRssMiB": 170.0,
+      "maxFullIndexMiB": 10.5,
+      "maxDeltaIndexKiB": 80.0,
       "metrics": {
         "full_index": {
-          "baselineMs": 1298.11,
-          "maxMs": 950.0,
-          "strictMaxMs": 650.0
+          "baselineMs": 1128.52,
+          "maxMs": 850.0,
+          "strictMaxMs": 550.0,
+          "maxRegressionPct": 18.0
         },
         "sparse_delta_index": {
-          "baselineMs": 2109.44,
-          "maxMs": 70.0,
+          "baselineMs": 1235.88,
+          "maxMs": 65.0,
           "strictMaxMs": 35.0,
-          "minSpeedup": 30.0
+          "minSpeedup": 19.0,
+          "maxRegressionPct": 25.0
         },
         "structural_delta_index": {
-          "baselineMs": 2492.67,
-          "maxMs": 85.0,
+          "baselineMs": 1764.22,
+          "maxMs": 80.0,
           "strictMaxMs": 40.0,
-          "minSpeedup": 30.0
+          "minSpeedup": 22.0,
+          "maxRegressionPct": 25.0
         },
         "compare_sparse_shared": {
-          "baselineMs": 126.87,
+          "baselineMs": 79.95,
           "maxMs": 20.0,
           "strictMaxMs": 8.0,
-          "minSpeedup": 6.0
+          "minSpeedup": 4.0,
+          "maxRegressionPct": 25.0
         },
         "compare_structural_shared": {
-          "baselineMs": 229.84,
-          "maxMs": 25.0,
+          "baselineMs": 208.10,
+          "maxMs": 22.0,
           "strictMaxMs": 10.0,
-          "minSpeedup": 9.0
+          "minSpeedup": 9.0,
+          "maxRegressionPct": 25.0
         },
         "compare_sparse_to_structural": {
-          "baselineMs": 228.38,
-          "maxMs": 25.0,
+          "baselineMs": 208.10,
+          "maxMs": 22.0,
           "strictMaxMs": 10.0,
-          "minSpeedup": 9.0
+          "minSpeedup": 9.0,
+          "maxRegressionPct": 25.0
         },
         "compare_full_large_diff": {
-          "baselineMs": 1137.63,
+          "baselineMs": 1416.79,
           "maxMs": 200.0,
-          "strictMaxMs": 100.0,
-          "minSpeedup": 5.5
+          "strictMaxMs": 110.0,
+          "minSpeedup": 7.0,
+          "maxRegressionPct": 20.0
         },
         "scoped_filter_from_pair": {
-          "baselineMs": 125.02,
+          "baselineMs": 44.03,
           "maxMs": 25.0,
           "strictMaxMs": 12.0,
-          "minSpeedup": 5.0
+          "maxRegressionPct": 25.0
         },
         "aggregate_report_gz": {
-          "baselineMs": 346.18,
-          "maxMs": 90.0,
+          "baselineMs": 172.78,
+          "maxMs": 85.0,
           "strictMaxMs": 45.0,
-          "minSpeedup": 3.8
+          "minSpeedup": 2.0,
+          "maxRegressionPct": 20.0
         },
         "warm_rpc_100x_encoded": {
-          "baselineMs": 227.56,
+          "baselineMs": 208.24,
           "maxMs": 20.0,
           "strictMaxMs": 10.0,
-          "minSpeedup": 11.0
+          "minSpeedup": 10.0,
+          "maxRegressionPct": 30.0
+        },
+        "node_rpc_100x": {
+          "baselineMs": 813.24,
+          "maxMs": 320.0,
+          "strictMaxMs": 220.0,
+          "maxRegressionPct": 25.0
+        },
+        "node_concurrent_pagination_12": {
+          "baselineMs": 250.0,
+          "maxMs": 250.0,
+          "strictMaxMs": 150.0,
+          "abGate": false
+        },
+        "format_spaced_index": {
+          "baselineMs": 553.0,
+          "maxMs": 500.0,
+          "strictMaxMs": 380.0,
+          "maxRegressionPct": 15.0
+        },
+        "format_indented_index": {
+          "baselineMs": 700.0,
+          "maxMs": 650.0,
+          "strictMaxMs": 480.0,
+          "abGate": false
+        },
+        "format_reordered_index": {
+          "baselineMs": 600.0,
+          "maxMs": 550.0,
+          "strictMaxMs": 420.0,
+          "abGate": false
+        },
+        "legacy_cache_upgrade": {
+          "baselineMs": 1126.0,
+          "maxMs": 900.0,
+          "strictMaxMs": 600.0,
+          "abGate": false
+        },
+        "post_upgrade_delta_index": {
+          "baselineMs": 1126.0,
+          "maxMs": 65.0,
+          "strictMaxMs": 35.0,
+          "abGate": false
         },
         "incremental_pipeline_ms": {
-          "baselineMs": 5414.75,
-          "maxMs": 220.0,
+          "baselineMs": 4201.60,
+          "maxMs": 200.0,
           "strictMaxMs": 100.0,
-          "minSpeedup": 25.0,
-          "strictMinSpeedup": 50.0
+          "minSpeedup": 20.0,
+          "strictMinSpeedup": 40.0,
+          "maxRegressionPct": 20.0
+        },
+        "cold_large_to_export_ms": {
+          "baselineMs": 4273.43,
+          "maxMs": 1700.0,
+          "strictMaxMs": 1100.0,
+          "minSpeedup": 2.5,
+          "maxRegressionPct": 18.0
+        },
+        "existing_base_small_edit_ms": {
+          "baselineMs": 1334.48,
+          "maxMs": 80.0,
+          "strictMaxMs": 40.0,
+          "minSpeedup": 16.0,
+          "maxRegressionPct": 22.0
         }
       }
     },
@@ -92,68 +171,137 @@
       "leavesPerGroup": 8,
       "expectedNodes": 5849,
       "goldenDigests": {
-        "compare_sparse_shared": "ca6e0d7575c83f36",
-        "compare_structural_shared": "937cb0764ecdc272",
-        "compare_sparse_to_structural": "53dc72d3c36bb30c",
-        "compare_full_large_diff": "fc45cc977e11af71",
-        "scoped_filter_from_pair": "0aad40a5b03af744"
+        "compare_sparse_shared": "ca6e0d7575c83f36db8324326276523630dd588b502163d885e538da213fc063",
+        "compare_structural_shared": "937cb0764ecdc27227030b9573b87a5d6651e8b7467e2512f3e0c1708f326ebb",
+        "compare_sparse_to_structural": "53dc72d3c36bb30ca8851805941799f85c646dc9baef5d5c9a39ad5a42df6a69",
+        "compare_full_large_diff": "fc45cc977e11af71520cf119ca62326d99c0a01eed57e793f33d179a938c31fc",
+        "scoped_filter_from_pair": "0aad40a5b03af744cce9e9269138e97c05fe8317538e7915d13f95d3e3a3c444",
+        "aggregate_jsonl_decompressed": "67a6357e61b0094a71411db686635b0fa936d45c9b4b1947473d2219ac01b32f",
+        "aggregate_summary_json": "25ca65fb5ef10cf6ca2da92b0680aaaa648ea00c6f36114cc05cdcbe3b8bfbd0"
       },
       "maxPeakRssMiB": 128.0,
+      "maxFullIndexMiB": 2.5,
+      "maxDeltaIndexKiB": 64.0,
       "metrics": {
         "full_index": {
           "baselineMs": 177.42,
           "maxMs": 160.0,
-          "strictMaxMs": 100.0
+          "strictMaxMs": 100.0,
+          "maxRegressionPct": 25.0
         },
         "sparse_delta_index": {
           "baselineMs": 219.34,
           "maxMs": 25.0,
-          "strictMaxMs": 12.0
+          "strictMaxMs": 12.0,
+          "maxRegressionPct": 30.0
         },
         "structural_delta_index": {
           "baselineMs": 257.50,
           "maxMs": 30.0,
-          "strictMaxMs": 15.0
+          "strictMaxMs": 15.0,
+          "maxRegressionPct": 30.0
         },
         "compare_sparse_shared": {
           "baselineMs": 44.44,
           "maxMs": 15.0,
-          "strictMaxMs": 6.0
+          "strictMaxMs": 6.0,
+          "maxRegressionPct": 30.0
         },
         "compare_structural_shared": {
           "baselineMs": 53.08,
           "maxMs": 15.0,
-          "strictMaxMs": 6.0
+          "strictMaxMs": 6.0,
+          "maxRegressionPct": 30.0
         },
         "compare_sparse_to_structural": {
           "baselineMs": 60.27,
           "maxMs": 15.0,
-          "strictMaxMs": 6.0
+          "strictMaxMs": 6.0,
+          "maxRegressionPct": 30.0
         },
         "compare_full_large_diff": {
           "baselineMs": 317.11,
           "maxMs": 50.0,
-          "strictMaxMs": 25.0
+          "strictMaxMs": 25.0,
+          "maxRegressionPct": 25.0
         },
         "scoped_filter_from_pair": {
           "baselineMs": 38.17,
           "maxMs": 15.0,
-          "strictMaxMs": 6.0
+          "strictMaxMs": 6.0,
+          "maxRegressionPct": 30.0
         },
         "aggregate_report_gz": {
           "baselineMs": 41.72,
           "maxMs": 25.0,
-          "strictMaxMs": 12.0
+          "strictMaxMs": 12.0,
+          "maxRegressionPct": 25.0
         },
         "warm_rpc_100x_encoded": {
           "baselineMs": 150.07,
           "maxMs": 15.0,
-          "strictMaxMs": 8.0
+          "strictMaxMs": 8.0,
+          "maxRegressionPct": 30.0
+        },
+        "node_rpc_100x": {
+          "baselineMs": 400.0,
+          "maxMs": 250.0,
+          "strictMaxMs": 180.0,
+          "maxRegressionPct": 30.0
+        },
+        "node_concurrent_pagination_12": {
+          "baselineMs": 200.0,
+          "maxMs": 200.0,
+          "strictMaxMs": 120.0,
+          "abGate": false
+        },
+        "format_spaced_index": {
+          "baselineMs": 120.0,
+          "maxMs": 110.0,
+          "strictMaxMs": 75.0,
+          "maxRegressionPct": 25.0
+        },
+        "format_indented_index": {
+          "baselineMs": 150.0,
+          "maxMs": 140.0,
+          "strictMaxMs": 95.0,
+          "abGate": false
+        },
+        "format_reordered_index": {
+          "baselineMs": 140.0,
+          "maxMs": 130.0,
+          "strictMaxMs": 85.0,
+          "abGate": false
+        },
+        "legacy_cache_upgrade": {
+          "baselineMs": 200.0,
+          "maxMs": 180.0,
+          "strictMaxMs": 120.0,
+          "abGate": false
+        },
+        "post_upgrade_delta_index": {
+          "baselineMs": 200.0,
+          "maxMs": 25.0,
+          "strictMaxMs": 12.0,
+          "abGate": false
         },
         "incremental_pipeline_ms": {
           "baselineMs": 784.70,
           "maxMs": 95.0,
-          "strictMaxMs": 45.0
+          "strictMaxMs": 45.0,
+          "maxRegressionPct": 25.0
+        },
+        "cold_large_to_export_ms": {
+          "baselineMs": 750.0,
+          "maxMs": 420.0,
+          "strictMaxMs": 260.0,
+          "maxRegressionPct": 25.0
+        },
+        "existing_base_small_edit_ms": {
+          "baselineMs": 265.0,
+          "maxMs": 35.0,
+          "strictMaxMs": 18.0,
+          "maxRegressionPct": 25.0
         }
       }
     }

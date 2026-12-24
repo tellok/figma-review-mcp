@@ -769,3 +769,642 @@ class OptimizedEngineTests(unittest.TestCase):
             ans3, _ = service._dispatch_encoded("figma_compare_result", args, "t")
             self.assertEqual(ans3["state"], "not_found")
 
+
+class RegressionAndHardeningTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        service._json_cache.clear()
+        service._page_cache.clear()
+        service._resp_cache.clear()
+        service._dep_cache.clear()
+
+    def _changes_rows(self, db_path):
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            return [r[0] for r in db.execute("SELECT data FROM changes ORDER BY seq")]
+
+    def _changes_sha256(self, db_path):
+        import hashlib
+
+        h = hashlib.sha256()
+        for row in self._changes_rows(db_path):
+            h.update(row)
+        return h.hexdigest()
+
+    def test_concurrent_unix_socket_pagination_lifecycle_and_fd_stability(self):
+        """P0 + P2: Concurrent Unix socket pagination, keep-alive, reconnect, DB replacement,
+        eviction, cross-job isolation, stitched equality, TTL refresh, and zero FD leak."""
+        import concurrent.futures
+        import http.client
+        import os
+        import shutil
+        import socket
+        import subprocess
+        import threading
+        import time
+
+        svc_root = self.root / "cache"
+        svc_root.mkdir()
+        sock_path = self.root / "snapshot.sock"
+        token = "tok-concurrent"
+        key_a, key_b = "fileA", "fileB"
+
+        def setup_job(file_key, count, prefix):
+            ns = svc_root / engine.digest(
+                engine.encode([engine.digest(token.encode()), file_key, False])
+            )
+            ns.mkdir(exist_ok=True)
+            (ns / "1").mkdir(exist_ok=True)
+            (ns / "2").mkdir(exist_ok=True)
+            job = engine.digest(
+                engine.encode([ns.name, [file_key, ["1", "2"], False, []]])
+            )
+            db_path = ns / (job + ".db")
+            rows = []
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
+                db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB)")
+                for i in range(1, count + 1):
+                    row = engine.encode(
+                        {
+                            "id": f"{prefix}:{i}",
+                            "change": "modified",
+                            "fields": {"name": [f"old-{i}", f"new-{i}"]},
+                        }
+                    )
+                    rows.append(row)
+                    db.execute("INSERT INTO changes(seq, data) VALUES(?, ?)", (i, row))
+                db.commit()
+            status_path = ns / (job + ".json")
+            status_path.write_bytes(
+                engine.encode(
+                    {
+                        "state": "ready",
+                        "complete": True,
+                        "added": 0,
+                        "removed": 0,
+                        "modified": count,
+                    }
+                )
+            )
+            return ns, job, db_path, status_path, rows
+
+        ns_a, job_a, db_a, status_a, rows_a = setup_job(key_a, 700, "A")
+        ns_b, job_b, db_b, status_b, rows_b = setup_job(key_b, 200, "B")
+
+        class UnixHTTPConnection(http.client.HTTPConnection):
+            def connect(self):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(str(sock_path))
+                self.sock = s
+
+        def rpc_call(conn, args):
+            body = json.dumps({"name": "figma_compare_result", "args": args}).encode()
+            conn.request(
+                "POST",
+                "/rpc",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                    "X-Figma-Token": token,
+                },
+            )
+            resp = conn.getresponse()
+            data = resp.read()
+            self.assertEqual(resp.status, 200)
+            return json.loads(data.decode())
+
+        with patch.object(service, "ROOT", svc_root):
+            srv = service.Server(str(sock_path), service.Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                fd_dir = Path("/proc/self/fd")
+                fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
+
+                # 1. Warm page 0, then 3 concurrent batches of 4 uncached offsets (same repro as Codex).
+                def fetch_page(file_key, offset, limit=50):
+                    conn = UnixHTTPConnection("localhost", timeout=10)
+                    try:
+                        return rpc_call(
+                            conn,
+                            {
+                                "fileKey": file_key,
+                                "fromVersion": "1",
+                                "toVersion": "2",
+                                "offset": offset,
+                                "limit": limit,
+                            },
+                        )
+                    finally:
+                        conn.close()
+
+                first = fetch_page(key_a, 0, 50)
+                self.assertEqual(first["state"], "ready")
+                self.assertEqual(len(first["changes"]), 50)
+                collected_ids = [it["id"] for it in first["changes"]]
+
+                batches = [
+                    [50, 100, 150, 200],
+                    [250, 300, 350, 400],
+                    [450, 500, 550, 600],
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                    for batch in batches:
+                        futs_a = [ex.submit(fetch_page, key_a, off, 50) for off in batch]
+                        # Interleave job B concurrently to verify zero cross-job contamination.
+                        futs_b = [
+                            ex.submit(fetch_page, key_b, (off - 50) % 150, 50)
+                            for off in batch[:2]
+                        ]
+                        for off, f in zip(batch, futs_a):
+                            res = f.result()
+                            self.assertEqual(res["state"], "ready")
+                            self.assertEqual(len(res["changes"]), 50)
+                            expected_ids = [f"A:{i}" for i in range(off + 1, off + 51)]
+                            self.assertEqual(
+                                [it["id"] for it in res["changes"]], expected_ids
+                            )
+                            collected_ids.extend(expected_ids)
+                        for f in futs_b:
+                            res_b = f.result()
+                            self.assertEqual(res_b["state"], "ready")
+                            self.assertTrue(
+                                all(it["id"].startswith("B:") for it in res_b["changes"])
+                            )
+
+                # Last page [650..700] -> verify complete stitched pagination equals serial DB.
+                tail = fetch_page(key_a, 650, 50)
+                self.assertIsNone(tail["nextOffset"])
+                collected_ids.extend(it["id"] for it in tail["changes"])
+                self.assertEqual(collected_ids, [f"A:{i}" for i in range(1, 701)])
+
+                # 2. Keep-alive reuse + disconnect/reconnect on same socket.
+                ka = UnixHTTPConnection("localhost", timeout=10)
+                try:
+                    for off in (0, 50, 100):
+                        r = rpc_call(
+                            ka,
+                            {
+                                "fileKey": key_a,
+                                "fromVersion": "1",
+                                "toVersion": "2",
+                                "offset": off,
+                                "limit": 50,
+                            },
+                        )
+                        self.assertEqual(r["changes"][0]["id"], f"A:{off + 1}")
+                finally:
+                    ka.close()
+                reconn = fetch_page(key_a, 150, 50)
+                self.assertEqual(reconn["changes"][0]["id"], "A:151")
+
+                # 3. DB replacement (new inode) invalidates caches cleanly.
+                new_db = ns_a / (job_a + ".db.new")
+                with contextlib.closing(sqlite3.connect(new_db)) as db:
+                    db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB)")
+                    db.execute(
+                        "INSERT INTO changes(seq, data) VALUES(1, ?)",
+                        (engine.encode({"id": "REPLACED:1", "change": "added"}),),
+                    )
+                    db.commit()
+                new_db.replace(db_a)
+                status_a.write_bytes(
+                    engine.encode(
+                        {
+                            "state": "ready",
+                            "complete": True,
+                            "added": 1,
+                            "removed": 0,
+                            "modified": 0,
+                        }
+                    )
+                )
+                replaced = fetch_page(key_a, 0, 50)
+                self.assertEqual([it["id"] for it in replaced["changes"]], ["REPLACED:1"])
+
+                # 4. TTL refresh on warm _dispatch_encoded cache hit.
+                old_ts = time.time() - (service.UTIME_MIN_INTERVAL + 120)
+                for p in (ns_a, status_a, db_a, ns_a / "1", ns_a / "2"):
+                    os.utime(p, (old_ts, old_ts))
+                _ = fetch_page(key_a, 0, 50)  # primes cache after replacement
+                os.utime(status_a, (old_ts, old_ts))
+                os.utime(db_a, (old_ts, old_ts))
+                os.utime(ns_a / "1", (old_ts, old_ts))
+                os.utime(ns_a / "2", (old_ts, old_ts))
+                _ = fetch_page(key_a, 0, 50)
+                for p in (status_a, db_a, ns_a / "1", ns_a / "2"):
+                    self.assertGreater(p.stat().st_mtime, old_ts + 60)
+
+                # 5. Cache eviction removes cached responses cleanly.
+                service.remove_group([db_b, status_b])
+                evicted = fetch_page(key_b, 0, 50)
+                self.assertEqual(evicted["state"], "not_found")
+
+                # 6. Optional real Node dist/src/snapshots.js concurrent pagination check.
+                repo_root = Path(__file__).resolve().parent.parent
+                dist_snap = repo_root / "dist" / "src" / "snapshots.js"
+                node_bin = shutil.which("node")
+                if node_bin and dist_snap.is_file():
+                    ns_n, _, _, _, _ = setup_job("nodeFile", 650, "N")
+                    node_script = """
+import { snapshotRequest } from %s;
+process.env.SNAPSHOT_SOCKET = %s;
+const req = (offset) => snapshotRequest("figma_compare_result", {
+  fileKey: "nodeFile", fromVersion: "1", toVersion: "2", offset, limit: 50
+}, %s);
+const p0 = await req(0);
+if (p0.state !== "ready" || p0.changes.length !== 50) process.exit(2);
+const seen = new Set(p0.changes.map((x) => x.id));
+for (const batch of [[50,100,150,200],[250,300,350,400],[450,500,550,600]]) {
+  const res = await Promise.all(batch.map((off) => req(off)));
+  for (let i = 0; i < batch.length; i++) {
+    const r = res[i];
+    if (r.state !== "ready" || r.changes.length !== 50) process.exit(3);
+    for (const it of r.changes) seen.add(it.id);
+  }
+}
+if (seen.size !== 650) process.exit(4);
+""" % (
+                        json.dumps(dist_snap.as_uri()),
+                        json.dumps(str(sock_path)),
+                        json.dumps(token),
+                    )
+                    proc = subprocess.run(
+                        [node_bin, "--input-type=module", "-e", node_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"Node snapshotRequest concurrent pagination failed: {proc.stderr}",
+                    )
+
+                # 7. Sustained concurrent burst must not leak file descriptors.
+                if fd_dir.is_dir():
+                    fds_after = len(list(fd_dir.iterdir()))
+                    self.assertLessEqual(fds_after - fds_before, 4)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 8. Byte-bounded LRU enforcement check.
+        lru = service._BoundedLRU(cap=100, max_bytes=1024)
+        for i in range(10):
+            lru.put((f"k{i}",), i, size=300)
+        self.assertLessEqual(lru._bytes, 1024)
+        self.assertLessEqual(len(lru._data), 4)
+
+    def test_legacy_cache_auto_upgrade_lifecycle_and_safety(self):
+        """P1: Auto-detect legacy/incomplete cache, on-demand + background progressive upgrade,
+        hard-link delta safety, idempotency, concurrent dedup, failure fallback, restart recovery."""
+        import concurrent.futures
+        import os
+
+        ns = self.root / engine.digest(b"ns-legacy")
+        ns.mkdir()
+
+        def make_doc(ver, label, extra=None):
+            kids = [
+                node(1, node(2, text=label), node(3, text="stay")),
+                node(4, text="other"),
+            ]
+            if extra is not None:
+                kids.append(extra)
+            return {"version": ver, "lastModified": "2026-01-01T00:00:00Z", "document": node(0, *kids)}
+
+        # Build legacy v1 (index.db only, 32-byte SHA-256) and hard-linked legacy delta v2.
+        v1 = ns / "1"
+        v1.mkdir()
+        (v1 / "file.json").write_bytes(engine.encode(make_doc("1", "v1")))
+        with contextlib.closing(sqlite3.connect(v1 / "index.db")) as db:
+            info1 = engine.index_file(v1 / "file.json", db, "1")
+        (v1 / "info.json").write_bytes(engine.encode(info1))
+
+        v2 = ns / "2"
+        v2.mkdir()
+        (v2 / "file.json").write_bytes(engine.encode(make_doc("2", "v2")))
+        os.link(v1 / "index.db", v2 / "index.db")
+        with (
+            contextlib.closing(sqlite3.connect(v2 / "index.db")) as base_db,
+            contextlib.closing(sqlite3.connect(v2 / "delta.db")) as d_db,
+        ):
+            info2 = engine.index_file(v2 / "file.json", d_db, "2", base_db)
+        (v2 / "info.json").write_bytes(engine.encode(info2))
+
+        self.assertTrue(engine.needs_upgrade(v1))
+        self.assertTrue(engine.needs_upgrade(v2))
+
+        # Capture golden diff on legacy caches BEFORE any upgrade (with auto-migrate disabled).
+        with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+            legacy_cmp = self.root / "legacy_cmp.db"
+            res_before = engine.compare(v1, v2, legacy_cmp)
+            sha_before = self._changes_sha256(legacy_cmp)
+            self.assertEqual(res_before["modified"], 1)
+
+        # Simulate crash leftover temp dir and low-disk failure -> legacy cache stays intact & readable.
+        stale_tmp = v1 / ".upgrade.tmp.99999.1"
+        stale_tmp.mkdir()
+        (stale_tmp / "partial.db").write_bytes(b"junk")
+        low_disk = engine.upgrade_version_dir(v1, min_free=1 << 60)
+        self.assertFalse(low_disk["upgraded"])
+        self.assertEqual(low_disk["reason"], "low_disk")
+        self.assertFalse(stale_tmp.exists())  # cleaned up on attempt
+        self.assertTrue(engine.needs_upgrade(v1))
+        with contextlib.closing(engine.connect(v1)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM nodes").fetchone()[0], 5)
+
+        # Read-only directory must not fail or corrupt.
+        v_ro = self.root / "ro_test" / "9"
+        v_ro.mkdir(parents=True)
+        (v_ro / "file.json").write_bytes(engine.encode(make_doc("9", "ro")))
+        with contextlib.closing(sqlite3.connect(v_ro / "index.db")) as db:
+            engine.index_file(v_ro / "file.json", db, "9")
+        v_ro.chmod(0o555)
+        try:
+            ro_res = engine.upgrade_version_dir(v_ro)
+            self.assertFalse(ro_res["upgraded"])
+            self.assertEqual(ro_res["reason"], "readonly")
+        finally:
+            v_ro.chmod(0o755)
+
+        # Outdated FGIDX001 magic must be detected as needing upgrade.
+        (v1 / "index.idx").write_bytes(b"FGIDX001" + b"\x00" * 64)
+        self.assertTrue(engine.needs_upgrade(v1))
+
+        # On-demand upgrade via build_index(v3): upgrades v1 automatically & builds v3 as fast v2 delta,
+        # while hard-linked legacy v2 retains its old inode and stays 100% readable!
+        v1_old_ino = (v1 / "index.db").stat().st_ino
+        v2_base_ino = (v2 / "index.db").stat().st_ino
+        self.assertEqual(v1_old_ino, v2_base_ino)
+
+        orig_mtime_ns = v1.stat().st_mtime_ns - 5_000_000_000
+        os.utime(v1, ns=(orig_mtime_ns, orig_mtime_ns))
+
+        v3 = ns / "3"
+        v3.mkdir()
+        (v3 / "file.json").write_bytes(engine.encode(make_doc("3", "v3")))
+        info3 = engine.build_index(v3, "3")
+        self.assertEqual(info3["indexMode"], "sparse")
+        self.assertEqual(info3["indexFormat"], engine.INDEX_FORMAT_VERSION)
+        self.assertTrue(engine.has_current_idx(v1))
+        self.assertTrue(engine.has_current_idx(v3))
+        # v1 got a new inode, while v2 still points to old inode and reads cleanly!
+        self.assertNotEqual((v1 / "index.db").stat().st_ino, v1_old_ino)
+        self.assertEqual((v2 / "index.db").stat().st_ino, v2_base_ino)
+        self.assertEqual(v1.stat().st_mtime_ns, orig_mtime_ns)
+        with contextlib.closing(engine.connect(v2)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM nodes").fetchone()[0], 5)
+
+        # Idempotent repeat upgrade & concurrent upgrade deduplication on v2.
+        self.assertTrue(engine.upgrade_version_dir(v1).get("alreadyCurrent"))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda _: engine.upgrade_version_dir(v2), range(4)))
+        self.assertEqual(sum(1 for r in results if r.get("upgraded")), 1)
+        self.assertTrue(engine.has_current_idx(v2))
+        self.assertTrue((v2 / "delta.idx").is_file())
+        info2_after = json.loads((v2 / "info.json").read_bytes().decode())
+        self.assertEqual(info2_after["indexFormat"], engine.INDEX_FORMAT_VERSION)
+        self.assertTrue(info2_after["upgradedFromLegacy"])
+
+        # Diff after upgrade must match pre-upgrade golden SHA-256 byte-for-byte!
+        after_cmp = self.root / "after_cmp.db"
+        res_after = engine.compare(v1, v2, after_cmp)
+        self.assertEqual(res_after["modified"], res_before["modified"])
+        self.assertEqual(self._changes_sha256(after_cmp), sha_before)
+
+        # Background progressive migration via service.migrate_legacy_cache()
+        v4 = ns / "4"
+        v4.mkdir()
+        (v4 / "file.json").write_bytes(engine.encode(make_doc("4", "v4")))
+        with contextlib.closing(sqlite3.connect(v4 / "index.db")) as db:
+            engine.index_file(v4 / "file.json", db, "4")
+        with (
+            patch.object(service, "ROOT", self.root),
+            patch.object(service, "RESERVE", 1024),
+        ):
+            migrated = service.migrate_legacy_cache(max_dirs=2)
+            self.assertGreaterEqual(migrated, 1)
+            self.assertTrue(engine.has_current_idx(v4))
+
+    def test_json_format_sensitivity_reuses_nodes_and_detects_real_changes(self):
+        """P1: Extra whitespace, newlines/indentation, and deep key reordering must reuse nodes
+        without full rebuild, preserve exact SQLite attributes & diff SHA-256, and NEVER ignore
+        in-string spaces or real attribute changes."""
+
+        def reorder_keys(obj):
+            if isinstance(obj, dict):
+                return {k: reorder_keys(obj[k]) for k in reversed(list(obj.keys()))}
+            if isinstance(obj, list):
+                return [reorder_keys(x) for x in obj]
+            return obj
+
+        def make_tree(ver, mod_text="hello world", extra_child=False, extra_val=1):
+            children = []
+            for i in range(1, 26):
+                txt = mod_text if i == 5 else f"item {i} with  spaces"
+                children.append(
+                    {
+                        "id": f"1:{i}",
+                        "name": f"Node {i}",
+                        "type": "TEXT",
+                        "characters": txt,
+                        "fills": [{"type": "SOLID", "color": {"r": 0.2, "g": 0.4, "b": 0.6, "a": 1}}],
+                        "absoluteBoundingBox": {"x": i * 10, "y": 20, "width": 100, "height": 30},
+                        "extra": extra_val if i == 5 else 1,
+                    }
+                )
+            if extra_child:
+                children.insert(
+                    2,
+                    {
+                        "id": "1:999",
+                        "name": "Inserted",
+                        "type": "RECTANGLE",
+                        "fills": [{"type": "SOLID", "color": {"r": 1, "g": 0, "b": 0, "a": 1}}],
+                    },
+                )
+            return {
+                "version": ver,
+                "lastModified": "2026-01-01T00:00:00Z",
+                "document": {
+                    "id": "0:0",
+                    "name": "Doc",
+                    "type": "DOCUMENT",
+                    "children": [
+                        {"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": children}
+                    ],
+                },
+            }
+
+        d1 = self.root / "1"
+        d1.mkdir()
+        (d1 / "file.json").write_bytes(json.dumps(make_tree("1"), separators=(",", ":")).encode())
+        engine.build_index(d1, "1")
+
+        # Baseline compact v2 (1 modified node)
+        v2_doc = make_tree("2", mod_text="updated text")
+        d2 = self.root / "2"
+        d2.mkdir()
+        v2_compact = json.dumps(v2_doc, separators=(",", ":")).encode()
+        (d2 / "file.json").write_bytes(v2_compact)
+        info2 = engine.build_index(d2, "2")
+        self.assertEqual(info2["indexMode"], "sparse")
+        cmp_base = self.root / "cmp_base.db"
+        res_base = engine.compare(d1, d2, cmp_base)
+        self.assertEqual(res_base["modified"], 1)
+        sha_base = self._changes_sha256(cmp_base)
+
+        variants = {
+            "3": v2_compact.replace(b',"name":', b', "name":'),
+            "4": json.dumps(v2_doc, indent=2).encode(),
+            "5": json.dumps(reorder_keys(v2_doc), separators=(",", ":")).encode(),
+        }
+        for ver, payload in variants.items():
+            dv = self.root / ver
+            dv.mkdir()
+            (dv / "file.json").write_bytes(payload)
+            info = engine.build_index(dv, "2")
+            self.assertEqual(info["indexMode"], "sparse", f"variant {ver} degraded to {info['indexMode']}")
+            self.assertGreaterEqual(info["reusedNodes"], 25)
+            # Verify SQLite overlay + attributes() reads EVERY node accurately despite reformatted offsets.
+            with contextlib.closing(engine.connect(dv)) as db, (dv / "file.json").open("rb") as raw:
+                rows = db.execute("SELECT * FROM nodes ORDER BY pos").fetchall()
+                self.assertEqual(len(rows), 27)
+                for r in rows:
+                    attr = engine.attributes(raw, r)
+                    self.assertEqual(attr["id"], r["id"])
+            cmp_v = self.root / f"cmp_{ver}.db"
+            res_v = engine.compare(d1, dv, cmp_v)
+            self.assertEqual(res_v["modified"], 1)
+            self.assertEqual(self._changes_sha256(cmp_v), sha_base)
+
+        # Structural edit + pretty-print indentation
+        v3_doc = make_tree("6", mod_text="hello world", extra_child=True)
+        d6 = self.root / "6"
+        d6.mkdir()
+        (d6 / "file.json").write_bytes(json.dumps(v3_doc, indent=2).encode())
+        info6 = engine.build_index(d6, "6")
+        self.assertEqual(info6["indexMode"], "structural")
+        self.assertGreaterEqual(info6["reusedNodes"], 24)
+        with contextlib.closing(engine.connect(d6)) as db, (d6 / "file.json").open("rb") as raw:
+            rows = db.execute("SELECT * FROM nodes ORDER BY pos").fetchall()
+            self.assertEqual(len(rows), 28)
+            for r in rows:
+                self.assertEqual(engine.attributes(raw, r)["id"], r["id"])
+        cmp6 = self.root / "cmp6.db"
+        res6 = engine.compare(d1, d6, cmp6)
+        self.assertEqual(res6["added"], 1)
+        self.assertEqual(res6["modified"], 1)  # page children array changed
+
+        # Negative test: in-string space change MUST be detected!
+        d7 = self.root / "7"
+        d7.mkdir()
+        (d7 / "file.json").write_bytes(
+            json.dumps(make_tree("7", mod_text="hello  world"), separators=(",", ":")).encode()
+        )
+        engine.build_index(d7, "7")
+        cmp7 = self.root / "cmp7.db"
+        res7 = engine.compare(d1, d7, cmp7)
+        self.assertEqual(res7["modified"], 1)
+        row7 = json.loads(self._changes_rows(cmp7)[0].decode())
+        self.assertEqual(row7["id"], "1:5")
+        self.assertEqual(row7["fields"]["characters"], ["hello world", "hello  world"])
+
+    def test_aggregate_top30_tie_breaking_full_summary_parity(self):
+        """P1: Go aggregate topGroups must match Python Counter.most_common(30) exact
+        first-seen tie order, truncation, remainingChanges, null bucket, and decompressed JSONL."""
+        import aggregate
+        import gzip
+        import hashlib
+
+        def make_many_groups(ver, suffix):
+            # 40 frames in non-lexicographic ID order ("f-40", "f-09", ...) + 40 components + 2 unassigned leaves
+            frames = []
+            for idx in range(40):
+                # Deliberately non-sorted IDs so lexicographic order differs from first-seen order!
+                fid = f"9:{100 - idx}"
+                cid = f"8:{200 - idx}"
+                # First 3 groups have count 3, remaining 37 groups all tie at count 1!
+                n_kids = 3 if idx < 3 else 1
+                kids = [
+                    {
+                        "id": f"7:{idx}:{k}",
+                        "name": f"Leaf-{idx}-{k}",
+                        "type": "TEXT",
+                        "characters": f"{suffix}-{idx}-{k}",
+                    }
+                    for k in range(n_kids)
+                ]
+                frames.append(
+                    {
+                        "id": fid,
+                        "name": f"Frame {idx}",
+                        "type": "FRAME",
+                        "children": [
+                            {
+                                "id": cid,
+                                "name": f"Comp {idx}",
+                                "type": "COMPONENT",
+                                "children": kids,
+                            }
+                        ],
+                    }
+                )
+            # Add 2 top-level non-frame, non-component nodes to test the null bucket.
+            frames.append({"id": "5:1", "name": "Loose1", "type": "TEXT", "characters": f"u1-{suffix}"})
+            frames.append({"id": "5:2", "name": "Loose2", "type": "TEXT", "characters": f"u2-{suffix}"})
+            return {
+                "version": ver,
+                "lastModified": "2026-01-01T00:00:00Z",
+                "document": {
+                    "id": "0:0",
+                    "name": "Doc",
+                    "type": "DOCUMENT",
+                    "children": [
+                        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": frames}
+                    ],
+                },
+            }
+
+        d1, d2 = self.root / "1", self.root / "2"
+        d1.mkdir()
+        d2.mkdir()
+        (d1 / "file.json").write_bytes(engine.encode(make_many_groups("1", "a")))
+        (d2 / "file.json").write_bytes(engine.encode(make_many_groups("2", "b")))
+        engine.build_index(d1, "1")
+        engine.build_index(d2, "2")
+
+        cmp_db = self.root / "tie_cmp.db"
+        res = engine.compare(d1, d2, cmp_db)
+        total = res["added"] + res["modified"] + res["removed"]
+        self.assertEqual(total, 3 * 3 + 37 * 1 + 2)
+
+        gz_go = self.root / "go.gz"
+        go_rep = aggregate.report([d1, d2], cmp_db, gz_go, total)
+
+        gz_py = self.root / "py.gz"
+        with patch.object(engine, "has_current_idx", return_value=False):
+            py_rep = aggregate.report([d1, d2], cmp_db, gz_py, total)
+
+        for field in ("rows", "byChange", "byNodeType", "byFrame", "byComponent"):
+            self.assertEqual(go_rep[field], py_rep[field], f"Mismatch in aggregate.{field}")
+
+        self.assertTrue(go_rep["byFrame"]["truncated"])
+        self.assertEqual(len(go_rep["byFrame"]["items"]), 30)
+        self.assertEqual(go_rep["byFrame"]["groups"], 41)  # 40 frames + null bucket
+        self.assertEqual(go_rep["byComponent"]["groups"], 41)
+        # First-seen tie order: index 3 ("9:97") must appear BEFORE index 39 ("9:61"), NOT lexicographically!
+        tie_ids = [it["id"] for it in go_rep["byFrame"]["items"][4:10]]
+        self.assertEqual(tie_ids, ["9:97", "9:96", "9:95", "9:94", "9:93", "9:92"])
+
+        # Decompressed JSONL must match full SHA-256 identically.
+        self.assertEqual(
+            hashlib.sha256(gzip.decompress(gz_go.read_bytes())).hexdigest(),
+            hashlib.sha256(gzip.decompress(gz_py.read_bytes())).hexdigest(),
+        )
+
+

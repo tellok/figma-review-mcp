@@ -1,8 +1,8 @@
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS build
 WORKDIR /src
-COPY scanner/main.go .
+COPY scanner/ .
 ARG TARGETARCH
-RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /figscan main.go
+RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /figscan .
 
 FROM python:3.12-slim-bookworm
 WORKDIR /app

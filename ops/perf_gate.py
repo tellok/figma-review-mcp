@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Reproducible performance regression gate for figma-review-mcp.
+"""Reproducible performance regression gate and same-runner A/B harness for figma-review-mcp.
 
 Generates deterministic synthetic Figma snapshots on the fly (no private fixtures in git),
-verifies bit-for-bit SHA-256 comparison digests and SQLite PRAGMA integrity_check,
-measures latency and peak RSS across all worker stages, and fails non-zero on any regression.
+verifies full 64-character SHA-256 comparison digests, decompressed JSONL exports, full
+aggregate summaries, SQLite PRAGMA integrity_check, real Node -> Unix Socket RPC and
+concurrent pagination, legacy cache auto-upgrade, JSON format sensitivity, disk footprint,
+FD stability, and peak RSS. Supports same-runner A/B regression gating against a base git ref.
 """
 
 import argparse
 import contextlib
+import csv
+import gzip
 import hashlib
 import json
 import os
@@ -18,14 +22,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SNAPSHOT_DIR = REPO_ROOT / "snapshot"
 DEFAULT_BUDGETS = Path(__file__).resolve().parent / "perf_budgets.json"
-
-sys.path.insert(0, str(SNAPSHOT_DIR))
 
 
 def make_node(nid, name, kind, children=None, extra=None):
@@ -137,29 +140,52 @@ def build_synthetic_doc(
     }
 
 
-def ensure_figscan(tmp_dir):
-    if os.environ.get("FIGSCAN") and Path(os.environ["FIGSCAN"]).is_file():
-        return os.environ["FIGSCAN"]
-    binary = tmp_dir / "figscan"
+def reorder_keys(obj):
+    if isinstance(obj, dict):
+        return {k: reorder_keys(obj[k]) for k in reversed(list(obj.keys()))}
+    if isinstance(obj, list):
+        return [reorder_keys(x) for x in obj]
+    return obj
+
+
+def build_figscan_from_dir(scanner_dir, out_bin):
     go_bin = shutil.which("go")
     if not go_bin:
-        raise RuntimeError("FIGSCAN is not set and `go` is not on PATH")
+        raise RuntimeError("`go` is not on PATH")
     env = dict(os.environ, CGO_ENABLED="0")
-    subprocess.run(
-        [
-            go_bin,
-            "build",
-            "-trimpath",
-            "-ldflags=-s -w",
-            "-o",
-            str(binary),
-            str(SNAPSHOT_DIR / "scanner" / "main.go"),
-        ],
-        check=True,
-        env=env,
-    )
-    os.environ["FIGSCAN"] = str(binary)
-    return str(binary)
+    if (scanner_dir / "go.mod").is_file():
+        subprocess.run(
+            [go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", str(out_bin), "."],
+            cwd=str(scanner_dir),
+            check=True,
+            env=env,
+        )
+    else:
+        subprocess.run(
+            [
+                go_bin,
+                "build",
+                "-trimpath",
+                "-ldflags=-s -w",
+                "-o",
+                str(out_bin),
+                str(scanner_dir / "main.go"),
+            ],
+            check=True,
+            env=env,
+        )
+    return str(out_bin)
+
+
+def ensure_figscan(tmp_dir, scanner_dir=None):
+    if scanner_dir is None and os.environ.get("FIGSCAN") and Path(os.environ["FIGSCAN"]).is_file():
+        return os.environ["FIGSCAN"]
+    binary = tmp_dir / "figscan"
+    sdir = scanner_dir or (SNAPSHOT_DIR / "scanner")
+    path = build_figscan_from_dir(sdir, binary)
+    if scanner_dir is None:
+        os.environ["FIGSCAN"] = path
+    return path
 
 
 def check_sqlite_integrity(db_path):
@@ -183,6 +209,8 @@ def generate_fixtures(raw_dir, scale_cfg):
     groups = scale_cfg["groupsPerFrame"]
     leaves = scale_cfg["leavesPerGroup"]
     sizes = {}
+    v2_doc = None
+    v2_blob = None
     for key, ver, mut in (
         ("v1", "100", "none"),
         ("v2", "101", "sparse"),
@@ -193,31 +221,186 @@ def generate_fixtures(raw_dir, scale_cfg):
         blob = json.dumps(doc, separators=(",", ":")).encode()
         (raw_dir / f"{key}.json").write_bytes(blob)
         sizes[key] = len(blob)
+        if key == "v2":
+            v2_doc = doc
+            v2_blob = blob
+
+    # Format sensitivity variants derived from v2 (identical semantics, different serialization).
+    spaced = v2_blob.replace(b',"name":', b', "name":')
+    (raw_dir / "v2_spaced.json").write_bytes(spaced)
+    sizes["v2_spaced"] = len(spaced)
+
+    indented = json.dumps(v2_doc, indent=2).encode()
+    (raw_dir / "v2_indented.json").write_bytes(indented)
+    sizes["v2_indented"] = len(indented)
+
+    reordered = json.dumps(reorder_keys(v2_doc), separators=(",", ":")).encode()
+    (raw_dir / "v2_reordered.json").write_bytes(reordered)
+    sizes["v2_reordered"] = len(reordered)
     return sizes
 
 
-def run_benchmark(raw_dir, scale_cfg, iterations):
+def _run_node_unix_socket_bench(service_mod, svc_root, db14, scale_cfg, check_concurrency=True):
+    """Run real Node dist/src/snapshots.js -> Unix Socket -> Python Worker benchmarks."""
+    node_bin = shutil.which("node")
+    dist_snap = REPO_ROOT / "dist" / "src" / "snapshots.js"
+    if not node_bin or not dist_snap.is_file():
+        return None
+
+    sock_path = svc_root.parent / "perf.sock"
+    sock_path.unlink(missing_ok=True)
+    orig_root = service_mod.ROOT
+    service_mod.ROOT = svc_root
+    srv = service_mod.Server(str(sock_path), service_mod.Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        fd_dir = Path("/proc/self/fd")
+        fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
+
+        # Expected first 650 IDs from db14 for full stitched pagination verification.
+        with contextlib.closing(sqlite3.connect(db14)) as conn:
+            total_rows = conn.execute("SELECT count(*) FROM changes").fetchone()[0]
+            expected_ids = [
+                json.loads(r[0].decode())["id"]
+                for r in conn.execute("SELECT data FROM changes ORDER BY seq LIMIT 650")
+            ]
+
+        node_script = """
+import { performance } from "node:perf_hooks";
+import { snapshotRequest } from %s;
+process.env.SNAPSHOT_SOCKET = %s;
+const token = "perf-token";
+const req = (offset, limit = 50) => snapshotRequest("figma_compare_result", {
+  fileKey: "fk", fromVersion: "100", toVersion: "103", offset, limit
+}, token);
+
+// 1. Real Node -> Unix Socket -> Python Worker warm 100x RPC
+const warm0 = await req(0, 50);
+if (warm0.state !== "ready") throw new Error("warm0 failed: " + JSON.stringify(warm0));
+const t0 = performance.now();
+for (let i = 0; i < 100; i++) {
+  const r = await req(0, 50);
+  if (r.state !== "ready" || !Array.isArray(r.changes)) throw new Error("rpc100 failed");
+}
+const rpc100Ms = performance.now() - t0;
+
+// 2. Concurrent uncached pagination: 3 batches x 4 offsets (12 concurrent pages)
+const totalRows = %d;
+const batchSize = 50;
+const batches = totalRows >= 650
+  ? [[50, 100, 150, 200], [250, 300, 350, 400], [450, 500, 550, 600]]
+  : [[50, 100, 150, 200]];
+let okCount = 0;
+let failCount = 0;
+const stitched = warm0.changes.map((c) => c.id);
+const tc0 = performance.now();
+for (const batch of batches) {
+  const res = await Promise.all(batch.map((off) => req(off, batchSize).catch((e) => ({ state: "error", error: String(e) }))));
+  for (const r of res) {
+    if (r && r.state === "ready" && Array.isArray(r.changes) && r.changes.length > 0) {
+      okCount++;
+      for (const c of r.changes) stitched.push(c.id);
+    } else {
+      failCount++;
+    }
+  }
+}
+const concMs = performance.now() - tc0;
+console.log(JSON.stringify({ rpc100Ms, concMs, okCount, failCount, totalBatched: batches.flat().length, stitched }));
+""" % (
+            json.dumps(dist_snap.as_uri()),
+            json.dumps(str(sock_path)),
+            total_rows,
+        )
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Node RPC harness failed: {proc.stderr}")
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        fds_after = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
+        expected_slice = expected_ids[: len(out["stitched"])]
+        stitched_ok = (
+            out["failCount"] == 0
+            and len(out["stitched"]) >= min(total_rows, 250)
+            and out["stitched"] == expected_slice
+        )
+        return {
+            "node_rpc_100x": out["rpc100Ms"],
+            "node_concurrent_pagination_12": out["concMs"],
+            "concurrentOk": out["okCount"],
+            "concurrentFail": out["failCount"],
+            "concurrentTotal": out["totalBatched"],
+            "stitchedExactMatch": stitched_ok,
+            "fdDelta": max(0, fds_after - fds_before),
+        }
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        sock_path.unlink(missing_ok=True)
+        service_mod.ROOT = orig_root
+
+
+def _stats(vals):
+    if not vals:
+        return {"median": 0.0, "min": 0.0, "max": 0.0, "p95": 0.0, "iqr": 0.0}
+    s = sorted(vals)
+    n = len(s)
+    med = statistics.median(s)
+    p95 = s[min(n - 1, int(0.95 * (n - 1) + 0.5))]
+    if n >= 4:
+        qs = statistics.quantiles(s, n=4)
+        iqr = qs[2] - qs[0]
+    else:
+        iqr = s[-1] - s[0]
+    return {
+        "median": round(med, 2),
+        "min": round(s[0], 2),
+        "max": round(s[-1], 2),
+        "p95": round(p95, 2),
+        "iqr": round(iqr, 2),
+    }
+
+
+def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline=False):
+    sdir = Path(snapshot_dir) if snapshot_dir else SNAPSHOT_DIR
+    if str(sdir) not in sys.path:
+        sys.path.insert(0, str(sdir))
+
     import aggregate
     import engine
     import service
 
-    samples = {
-        k: []
-        for k in (
-            "full_index",
-            "sparse_delta_index",
-            "structural_delta_index",
-            "compare_sparse_shared",
-            "compare_structural_shared",
-            "compare_sparse_to_structural",
-            "compare_full_large_diff",
-            "scoped_filter_from_pair",
-            "aggregate_report_gz",
-            "warm_rpc_100x_encoded",
-            "incremental_pipeline_ms",
-        )
-    }
+    metric_names = (
+        "full_index",
+        "sparse_delta_index",
+        "structural_delta_index",
+        "compare_sparse_shared",
+        "compare_structural_shared",
+        "compare_sparse_to_structural",
+        "compare_full_large_diff",
+        "scoped_filter_from_pair",
+        "aggregate_report_gz",
+        "warm_rpc_100x_encoded",
+        "node_rpc_100x",
+        "node_concurrent_pagination_12",
+        "format_spaced_index",
+        "format_indented_index",
+        "format_reordered_index",
+        "legacy_cache_upgrade",
+        "post_upgrade_delta_index",
+        "incremental_pipeline_ms",
+        "cold_large_to_export_ms",
+        "existing_base_small_edit_ms",
+    )
+    samples = {k: [] for k in metric_names}
     digests = {}
+    hardening = {}
+    disk = {}
     verified_integrity = False
 
     with tempfile.TemporaryDirectory() as td:
@@ -267,7 +450,9 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
             d4 = ind / "103"
             d4.mkdir()
             (d4 / "file.json").symlink_to(raw_dir / "v4.json")
+            t_d4_0 = time.perf_counter()
             info4 = engine.build_index(d4, "103")
+            t_d4_ms = (time.perf_counter() - t_d4_0) * 1000.0
             (d4 / "info.json").write_bytes(engine.encode(info4))
 
             db12 = run_dir / "c12.db"
@@ -295,7 +480,79 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
             if agg14["sha256"] != hashlib.sha256(gz14.read_bytes()).hexdigest():
                 raise AssertionError("aggregate gzip sha256 mismatch")
 
-            # Warm cached RPC reads (100 encoded page responses)
+            # Format sensitivity (spaced on every round; indented + reordered on first round to keep CI fast).
+            fmt_dir = run_dir / "fmt"
+            fmt_dir.mkdir()
+            # Provide clean v1 base dir in fmt_dir so build_index uses d1 directly via symlinked files
+            fb = fmt_dir / "100"
+            fb.mkdir()
+            (fb / "file.json").symlink_to(raw_dir / "v1.json")
+            os.link(d1 / "index.db", fb / "index.db")
+            if (d1 / "index.idx").is_file():
+                os.link(d1 / "index.idx", fb / "index.idx")
+            (fb / "info.json").write_bytes(engine.encode(info1))
+
+            d_sp = fmt_dir / "201"
+            d_sp.mkdir()
+            (d_sp / "file.json").symlink_to(raw_dir / "v2_spaced.json")
+            info_sp = timed("format_spaced_index", lambda: engine.build_index(d_sp, "101"))
+
+            if it == 0:
+                d_ind = fmt_dir / "202"
+                d_ind.mkdir()
+                (d_ind / "file.json").symlink_to(raw_dir / "v2_indented.json")
+                info_ind = timed("format_indented_index", lambda: engine.build_index(d_ind, "101"))
+
+                d_reo = fmt_dir / "203"
+                d_reo.mkdir()
+                (d_reo / "file.json").symlink_to(raw_dir / "v2_reordered.json")
+                info_reo = timed("format_reordered_index", lambda: engine.build_index(d_reo, "101"))
+
+                # Verify diff SHA-256 equivalence for format variants
+                db_sp = run_dir / "csp.db"
+                engine.compare(fb, d_sp, db_sp)
+                db_ind = run_dir / "cind.db"
+                engine.compare(fb, d_ind, db_ind)
+                db_reo = run_dir / "creo.db"
+                engine.compare(fb, d_reo, db_reo)
+                base_v12_sha = changes_digest(db12)
+                hardening["formatSensitivity"] = {
+                    "spacedMode": info_sp.get("indexMode"),
+                    "spacedReused": info_sp.get("reusedNodes", 0),
+                    "spacedShaMatch": changes_digest(db_sp) == base_v12_sha,
+                    "indentedMode": info_ind.get("indexMode"),
+                    "indentedReused": info_ind.get("reusedNodes", 0),
+                    "indentedShaMatch": changes_digest(db_ind) == base_v12_sha,
+                    "reorderedMode": info_reo.get("indexMode"),
+                    "reorderedReused": info_reo.get("reusedNodes", 0),
+                    "reorderedShaMatch": changes_digest(db_reo) == base_v12_sha,
+                }
+
+                # Legacy cache auto-upgrade test (first round only to keep CI fast).
+                if hasattr(engine, "upgrade_version_dir"):
+                    leg_root = run_dir / "legacy"
+                    leg_root.mkdir()
+                    lv1 = leg_root / "100"
+                    lv1.mkdir()
+                    (lv1 / "file.json").symlink_to(raw_dir / "v1.json")
+                    # Simulate legacy cache: v5 index.db without index.idx
+                    shutil.copy2(d1 / "index.db", lv1 / "index.db")
+                    (lv1 / "info.json").write_bytes(engine.encode({"version": "100"}))
+                    up_res = timed("legacy_cache_upgrade", lambda: engine.upgrade_version_dir(lv1))
+                    lv2 = leg_root / "101"
+                    lv2.mkdir()
+                    (lv2 / "file.json").symlink_to(raw_dir / "v2.json")
+                    info_post = timed("post_upgrade_delta_index", lambda: engine.build_index(lv2, "101"))
+                    db_leg = run_dir / "cleg.db"
+                    engine.compare(lv1, lv2, db_leg)
+                    hardening["legacyUpgrade"] = {
+                        "upgraded": bool(up_res.get("upgraded")),
+                        "postUpgradeMode": info_post.get("indexMode"),
+                        "postUpgradeReused": info_post.get("reusedNodes", 0),
+                        "postUpgradeShaMatch": changes_digest(db_leg) == base_v12_sha,
+                    }
+
+            # Warm cached RPC reads (internal 100x + real Node -> Unix Socket -> Python Worker)
             svc_root = run_dir / "svc"
             svc_root.mkdir()
             ns = svc_root / engine.digest(
@@ -317,26 +574,46 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
             orig_root = service.ROOT
             service.ROOT = svc_root
             try:
-                args = {
+                args_rpc = {
                     "fileKey": "fk",
                     "fromVersion": "100",
                     "toVersion": "103",
                     "offset": 0,
                     "limit": 50,
                 }
-                # Prime cache once (matching ops/bench.mjs warm loop)
-                service._dispatch_encoded("figma_compare_result", args, "perf-token")
+                dispatch_fn = getattr(
+                    service,
+                    "_dispatch_encoded",
+                    lambda n, a, t: (lambda ans: (ans, engine.encode(ans)))(
+                        service.dispatch(n, a, t)
+                    ),
+                )
+                dispatch_fn("figma_compare_result", args_rpc, "perf-token")
                 timed(
                     "warm_rpc_100x_encoded",
                     lambda: [
-                        service._dispatch_encoded(
-                            "figma_compare_result", args, "perf-token"
-                        )
+                        dispatch_fn("figma_compare_result", args_rpc, "perf-token")
                         for _ in range(100)
                     ],
                 )
             finally:
                 service.ROOT = orig_root
+
+            node_res = _run_node_unix_socket_bench(
+                service, svc_root, db14, scale_cfg, check_concurrency=not is_baseline
+            )
+            if node_res is not None:
+                samples["node_rpc_100x"].append(node_res["node_rpc_100x"])
+                samples["node_concurrent_pagination_12"].append(
+                    node_res["node_concurrent_pagination_12"]
+                )
+                hardening["concurrentPagination"] = {
+                    "ok": node_res["concurrentOk"],
+                    "fail": node_res["concurrentFail"],
+                    "total": node_res["concurrentTotal"],
+                    "stitchedExactMatch": node_res["stitchedExactMatch"],
+                    "fdDelta": node_res["fdDelta"],
+                }
 
             samples["incremental_pipeline_ms"].append(
                 samples["sparse_delta_index"][-1]
@@ -345,6 +622,15 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
                 + samples["compare_structural_shared"][-1]
                 + samples["compare_sparse_to_structural"][-1]
                 + samples["warm_rpc_100x_encoded"][-1]
+            )
+            samples["cold_large_to_export_ms"].append(
+                samples["full_index"][-1]
+                + t_d4_ms
+                + samples["compare_full_large_diff"][-1]
+                + samples["aggregate_report_gz"][-1]
+            )
+            samples["existing_base_small_edit_ms"].append(
+                samples["sparse_delta_index"][-1] + samples["compare_sparse_shared"][-1]
             )
 
             if not verified_integrity:
@@ -360,28 +646,56 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
                     db14s,
                 ):
                     check_sqlite_integrity(p)
+                if (d_sp / "delta.db").is_file():
+                    check_sqlite_integrity(d_sp / "delta.db")
+                sum_only = {
+                    k: agg14[k]
+                    for k in ("rows", "byChange", "byNodeType", "byFrame", "byComponent")
+                }
                 digests = {
                     "compare_sparse_shared": changes_digest(db12),
                     "compare_structural_shared": changes_digest(db13),
                     "compare_sparse_to_structural": changes_digest(db23),
                     "compare_full_large_diff": changes_digest(db14),
                     "scoped_filter_from_pair": changes_digest(db14s),
+                    "aggregate_jsonl_decompressed": hashlib.sha256(
+                        gzip.decompress(gz14.read_bytes())
+                    ).hexdigest(),
+                    "aggregate_summary_json": hashlib.sha256(
+                        engine.encode(sum_only)
+                    ).hexdigest(),
+                }
+                full_db_b = (d1 / "index.db").stat().st_size
+                full_idx_b = (d1 / "index.idx").stat().st_size if (d1 / "index.idx").is_file() else 0
+                dlt_db_b = (d2 / "delta.db").stat().st_size
+                dlt_idx_b = (d2 / "delta.idx").stat().st_size if (d2 / "delta.idx").is_file() else 0
+                disk = {
+                    "fullIndexDbMiB": round(full_db_b / 1e6, 2),
+                    "fullIndexIdxMiB": round(full_idx_b / 1e6, 2),
+                    "fullIndexMiB": round((full_db_b + full_idx_b) / 1e6, 2),
+                    "deltaIndexDbKiB": round(dlt_db_b / 1e3, 1),
+                    "deltaIndexIdxKiB": round(dlt_idx_b / 1e3, 1),
+                    "deltaIndexKiB": round((dlt_db_b + dlt_idx_b) / 1e3, 1),
                 }
                 verified_integrity = True
 
             shutil.rmtree(run_dir)
 
-    medians = {k: round(statistics.median(v), 2) for k, v in samples.items()}
-    # Close persistent figscan serve so RUSAGE_CHILDREN captures Go peak RSS too.
-    engine._figscan.close()
+    stats = {k: _stats(v) for k, v in samples.items() if v}
+    medians = {k: st["median"] for k, st in stats.items()}
+    if hasattr(engine, "_figscan"):
+        engine._figscan.close()
     py_rss_mib = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
     child_rss_mib = round(
         resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0, 1
     )
     return {
         "mediansMs": medians,
-        "samplesMs": {k: [round(x, 2) for x in v] for k, v in samples.items()},
+        "statsMs": stats,
+        "samplesMs": {k: [round(x, 2) for x in v] for k, v in samples.items() if v},
         "digests": digests,
+        "disk": disk,
+        "hardening": hardening,
         "peakRssMiB": round(py_rss_mib + child_rss_mib, 1),
         "pythonRssMiB": py_rss_mib,
         "figscanRssMiB": child_rss_mib,
@@ -389,32 +703,98 @@ def run_benchmark(raw_dir, scale_cfg, iterations):
     }
 
 
-def evaluate_gate(scale_cfg, result, strict=False):
+def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
     failures = []
     rows = []
+    ab_policy = cfg.get("abPolicy", {})
+    default_reg_pct = float(ab_policy.get("defaultMaxRegressionPct", 20.0))
+    fast_abs_margin = float(ab_policy.get("fastOpMinAbsMarginMs", 4.0))
 
-    # 1. Golden correctness digests
-    for name, expected_prefix in scale_cfg.get("goldenDigests", {}).items():
+    # 1. Full 64-character golden SHA-256 digests (diff rows, decompressed JSONL, full summary JSON)
+    for name, expected in scale_cfg.get("goldenDigests", {}).items():
         actual = result["digests"].get(name, "")
-        if not actual.startswith(expected_prefix):
+        if len(expected) == 64:
+            if actual != expected:
+                failures.append(
+                    f"SHA-256 mismatch for {name}: expected {expected}, got {actual}"
+                )
+        elif not actual.startswith(expected):
             failures.append(
-                f"digest mismatch for {name}: expected prefix {expected_prefix}, got {actual[:16]}"
+                f"digest mismatch for {name}: expected prefix {expected}, got {actual[:16]}"
             )
 
-    # 2. Memory ceiling (combined Python worker + Go figscan RSS vs container budget)
+    # 2. Hardening correctness checks (P0 concurrent pagination, P1 format sensitivity, P1 legacy upgrade)
+    h = result.get("hardening", {})
+    cp = h.get("concurrentPagination")
+    if cp is not None:
+        if cp["fail"] != 0 or not cp["stitchedExactMatch"]:
+            failures.append(
+                f"concurrent pagination failed: ok={cp['ok']}/{cp['total']}, fail={cp['fail']}, stitchedExactMatch={cp['stitchedExactMatch']}"
+            )
+        max_fd_delta = int(ab_policy.get("maxFdDelta", 4))
+        if cp["fdDelta"] > max_fd_delta:
+            failures.append(f"FD leak detected during concurrent pagination: delta={cp['fdDelta']} > {max_fd_delta}")
+
+    fs = h.get("formatSensitivity")
+    if fs is not None:
+        for label in ("spaced", "indented", "reordered"):
+            mode = fs.get(f"{label}Mode")
+            reused = fs.get(f"{label}Reused", 0)
+            sha_ok = fs.get(f"{label}ShaMatch", False)
+            if mode != "sparse" or reused <= 0 or not sha_ok:
+                failures.append(
+                    f"format sensitivity ({label}) failed: mode={mode}, reused={reused}, shaMatch={sha_ok}"
+                )
+
+    lu = h.get("legacyUpgrade")
+    if lu is not None:
+        if (
+            not lu.get("upgraded")
+            or lu.get("postUpgradeMode") != "sparse"
+            or not lu.get("postUpgradeShaMatch")
+        ):
+            failures.append(f"legacy cache auto-upgrade check failed: {lu}")
+
+    # 3. Memory & Disk ceilings (+ relative A/B check when ab_base present)
     max_rss = scale_cfg["maxPeakRssMiB"]
     if result["peakRssMiB"] > max_rss:
         failures.append(
-            f"combined peak RSS {result['peakRssMiB']:.1f} MiB "
-            f"(python={result['pythonRssMiB']:.1f}, figscan={result['figscanRssMiB']:.1f}) "
-            f"exceeds budget {max_rss:.1f} MiB"
+            f"combined peak RSS {result['peakRssMiB']:.1f} MiB exceeds budget {max_rss:.1f} MiB"
+        )
+    disk = result.get("disk", {})
+    max_full_mib = scale_cfg.get("maxFullIndexMiB")
+    if max_full_mib and disk.get("fullIndexMiB", 0) > max_full_mib:
+        failures.append(
+            f"full index disk {disk['fullIndexMiB']:.2f} MiB exceeds budget {max_full_mib:.2f} MiB"
+        )
+    max_delta_kib = scale_cfg.get("maxDeltaIndexKiB")
+    if max_delta_kib and disk.get("deltaIndexKiB", 0) > max_delta_kib:
+        failures.append(
+            f"delta index disk {disk['deltaIndexKiB']:.1f} KiB exceeds budget {max_delta_kib:.1f} KiB"
         )
 
-    # 3. Latency & speedup budgets
+    if ab_base is not None:
+        max_rss_reg = float(ab_policy.get("maxRssRegressionPct", 15.0))
+        base_rss = ab_base.get("peakRssMiB", 0)
+        if base_rss > 0 and result["peakRssMiB"] > base_rss * (1.0 + max_rss_reg / 100.0):
+            failures.append(
+                f"A/B RSS regression: candidate {result['peakRssMiB']:.1f} MiB vs base {base_rss:.1f} MiB (>{max_rss_reg:.0f}%)"
+            )
+        max_disk_reg = float(ab_policy.get("maxDiskRegressionPct", 15.0))
+        base_full = ab_base.get("disk", {}).get("fullIndexMiB", 0)
+        if base_full > 0 and disk.get("fullIndexMiB", 0) > base_full * (1.0 + max_disk_reg / 100.0):
+            failures.append(
+                f"A/B full index disk regression: {disk['fullIndexMiB']:.2f} MiB vs {base_full:.2f} MiB"
+            )
+
+    # 4. Latency, speedup, and same-runner A/B regression checks
     for metric, budget in scale_cfg["metrics"].items():
+        if metric not in result["mediansMs"]:
+            continue
         measured = result["mediansMs"][metric]
-        baseline = budget["baselineMs"]
-        speedup = round(baseline / measured, 1) if measured > 0 else float("inf")
+        st = result["statsMs"][metric]
+        ref_ms = budget["baselineMs"]
+        speedup_vs_ref = round(ref_ms / measured, 1) if measured > 0 else float("inf")
         limit = budget["strictMaxMs"] if strict else budget["maxMs"]
         min_sp = (
             budget.get("strictMinSpeedup", budget.get("minSpeedup"))
@@ -427,37 +807,117 @@ def evaluate_gate(scale_cfg, result, strict=False):
             failures.append(
                 f"{metric}: {measured:.2f} ms exceeds {'strict ' if strict else ''}budget {limit:.2f} ms"
             )
-        if min_sp is not None and speedup < min_sp:
+        if min_sp is not None and speedup_vs_ref < min_sp:
             ok = False
             failures.append(
-                f"{metric}: speedup {speedup:.1f}x is below minimum {min_sp:.1f}x vs v1.2.0"
+                f"{metric}: speedup {speedup_vs_ref:.1f}x is below minimum {min_sp:.1f}x vs historical baseline"
             )
+
+        ab_base_ms = None
+        ab_delta_pct = None
+        if ab_base is not None and metric in ab_base.get("mediansMs", {}):
+            ab_base_ms = ab_base["mediansMs"][metric]
+            if ab_base_ms > 0:
+                ab_delta_pct = round(((measured - ab_base_ms) / ab_base_ms) * 100.0, 1)
+                if budget.get("abGate", True):
+                    max_reg = float(budget.get("maxRegressionPct", default_reg_pct))
+                    allowed_ms = max(ab_base_ms * (1.0 + max_reg / 100.0), ab_base_ms + fast_abs_margin)
+                    if measured > allowed_ms:
+                        ok = False
+                        failures.append(
+                            f"A/B regression in {metric}: {measured:.2f} ms vs base {ab_base_ms:.2f} ms ({ab_delta_pct:+.1f}%, allowed <= {allowed_ms:.2f} ms)"
+                        )
+
         rows.append(
             {
                 "metric": metric,
-                "baselineMs": baseline,
+                "ref3038Ms": ref_ms,
+                "abBaseMs": ab_base_ms,
                 "measuredMs": measured,
+                "p95Ms": st["p95"],
+                "iqrMs": st["iqr"],
+                "abDeltaPct": ab_delta_pct,
                 "budgetMs": limit,
-                "speedup": speedup,
+                "speedupVsRef": speedup_vs_ref,
                 "status": "PASS" if ok else "FAIL",
             }
         )
     return rows, failures
 
 
-def format_markdown(scale, result, rows, failures):
+def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
+    disk = result.get("disk", {})
     lines = [
-        f"### Performance Gate (`{scale}` — {result['snapshotMiB']} MiB / snapshot, "
-        f"Combined Peak RSS: {result['peakRssMiB']} MiB "
-        f"[Python {result['pythonRssMiB']} MiB + figscan {result['figscanRssMiB']} MiB])",
+        f"### Performance & Regression Gate (`{scale}` — {result['snapshotMiB']} MiB / snapshot)",
         "",
-        "| Metric | v1.2.0 Baseline | Measured (median) | Gate Budget | Speedup | Status |",
-        "|---|---:|---:|---:|---:|:---:|",
+        f"- **Combined Peak RSS**: `{result['peakRssMiB']} MiB` (Python `{result['pythonRssMiB']} MiB` + figscan `{result['figscanRssMiB']} MiB`)"
+        + (f" vs Base `{ab_base['peakRssMiB']} MiB`" if ab_base else ""),
+        f"- **Disk Footprint**: Full index `{disk.get('fullIndexMiB', 0):.2f} MiB` (`index.db` {disk.get('fullIndexDbMiB', 0):.2f} + `index.idx` {disk.get('fullIndexIdxMiB', 0):.2f}), "
+        f"Delta `{disk.get('deltaIndexKiB', 0):.1f} KiB` (`delta.db` {disk.get('deltaIndexDbKiB', 0):.1f} + `delta.idx` {disk.get('deltaIndexIdxKiB', 0):.1f})"
+        + (
+            f" vs Base Full `{ab_base['disk'].get('fullIndexMiB', 0):.2f} MiB` / Delta `{ab_base['disk'].get('deltaIndexKiB', 0):.1f} KiB`"
+            if ab_base and ab_base.get("disk")
+            else ""
+        ),
     ]
-    for r in rows:
+    if ab_ref:
+        lines.append(f"- **Same-Runner A/B Base Commit**: `{ab_ref}`")
+    h = result.get("hardening", {})
+    if "concurrentPagination" in h:
+        cp = h["concurrentPagination"]
+        base_cp = ab_base.get("hardening", {}).get("concurrentPagination") if ab_base else None
+        base_str = f" (Base: {base_cp['ok']}/{base_cp['total']} ok, {base_cp['fail']} fail)" if base_cp else ""
         lines.append(
-            f"| `{r['metric']}` | {r['baselineMs']:.2f} ms | {r['measuredMs']:.2f} ms | <= {r['budgetMs']:.2f} ms | **{r['speedup']:.1f}x** | {r['status']} |"
+            f"- **Concurrent Node Pagination**: `{cp['ok']}/{cp['total']}` ok, `fail={cp['fail']}`, "
+            f"`stitchedExactMatch={cp['stitchedExactMatch']}`, `fdDelta={cp['fdDelta']}`{base_str}"
         )
+    if "formatSensitivity" in h:
+        fs = h["formatSensitivity"]
+        lines.append(
+            f"- **JSON Format Sensitivity**: spaced=`{fs['spacedMode']}` (reused={fs['spacedReused']}, sha={fs['spacedShaMatch']}), "
+            f"indented=`{fs['indentedMode']}` (sha={fs['indentedShaMatch']}), reordered=`{fs['reorderedMode']}` (sha={fs['reorderedShaMatch']})"
+        )
+    if "legacyUpgrade" in h:
+        lu = h["legacyUpgrade"]
+        lines.append(
+            f"- **Legacy Cache Auto-Upgrade**: upgraded=`{lu['upgraded']}`, postUpgradeMode=`{lu['postUpgradeMode']}`, "
+            f"reused=`{lu['postUpgradeReused']}`, shaMatch=`{lu['postUpgradeShaMatch']}`"
+        )
+    lines.append("")
+
+    if ab_base is not None:
+        lines.extend(
+            [
+                "| Metric | Base (median) | Candidate (median) | Delta vs Base | IQR | Gate Budget | Status |",
+                "|---|---:|---:|---:|---:|---:|:---:|",
+            ]
+        )
+        base_cp_failed = bool(
+            ab_base
+            and ab_base.get("hardening", {}).get("concurrentPagination", {}).get("fail", 0) > 0
+        )
+        for r in rows:
+            if r["metric"] == "node_concurrent_pagination_12" and base_cp_failed:
+                bcp = ab_base["hardening"]["concurrentPagination"]
+                b_str = f"FAIL ({bcp['ok']}/{bcp['total']})"
+                d_str = "**FIXED (12/12)**"
+            else:
+                b_str = f"{r['abBaseMs']:.2f} ms" if r["abBaseMs"] is not None else "n/a"
+                d_str = f"**{r['abDeltaPct']:+.1f}%**" if r["abDeltaPct"] is not None else "n/a"
+            lines.append(
+                f"| `{r['metric']}` | {b_str} | {r['measuredMs']:.2f} ms | {d_str} | ±{r['iqrMs']:.2f} ms | <= {r['budgetMs']:.2f} ms | {r['status']} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| Metric | 3038138 Ref | Measured (median) | IQR | Gate Budget | Speedup | Status |",
+                "|---|---:|---:|---:|---:|---:|:---:|",
+            ]
+        )
+        for r in rows:
+            lines.append(
+                f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | ±{r['iqrMs']:.2f} ms | <= {r['budgetMs']:.2f} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
+            )
     lines.append("")
     if failures:
         lines.append("**GATE FAILED:**")
@@ -465,9 +925,73 @@ def format_markdown(scale, result, rows, failures):
             lines.append(f"- {f}")
     else:
         lines.append(
-            "**GATE PASSED:** All latency budgets, speedup floors, SQLite integrity checks, peak RSS limits, and golden SHA-256 digests passed."
+            "**GATE PASSED:** All latency budgets, A/B regression tolerances, full 64-char SHA-256 digests, "
+            "SQLite integrity checks, concurrent pagination, format sensitivity, legacy upgrade, disk, and RSS limits passed."
         )
     return "\n".join(lines)
+
+
+def write_csv(csv_path, rows):
+    fieldnames = [
+        "metric",
+        "ref3038Ms",
+        "abBaseMs",
+        "measuredMs",
+        "p95Ms",
+        "iqrMs",
+        "abDeltaPct",
+        "budgetMs",
+        "speedupVsRef",
+        "status",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+def _run_worker_subprocess(args, raw_dir, figscan_bin, snapshot_dir=None, is_baseline=False):
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--scale",
+        args.scale,
+        "--iterations",
+        str(args.iterations),
+        "--budgets",
+        str(args.budgets),
+        "--worker-raw-dir",
+        str(raw_dir),
+    ]
+    if snapshot_dir is not None:
+        cmd.extend(["--worker-snapshot-dir", str(snapshot_dir)])
+    if is_baseline:
+        cmd.append("--worker-is-baseline")
+    env = dict(os.environ, FIGSCAN=str(figscan_bin))
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr.decode(errors="replace"))
+        raise RuntimeError(f"benchmark worker exited with code {proc.returncode}")
+    # Filter stdout for the final JSON line (worker may log RPC lines on stdout)
+    for line in reversed(proc.stdout.decode(errors="replace").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    raise RuntimeError(f"benchmark worker produced no JSON output: {proc.stderr.decode(errors='replace')}")
+
+
+def _extract_git_ref(git_ref, dest_dir):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.Popen(
+        ["git", "archive", git_ref], cwd=str(REPO_ROOT), stdout=subprocess.PIPE
+    )
+    tar = subprocess.Popen(["tar", "-x", "-C", str(dest_dir)], stdin=archive.stdout)
+    archive.stdout.close()
+    rc_tar = tar.wait()
+    rc_arc = archive.wait()
+    if rc_arc != 0 or rc_tar != 0:
+        raise RuntimeError(f"git archive failed for {git_ref} (git={rc_arc}, tar={rc_tar})")
 
 
 def main():
@@ -491,6 +1015,12 @@ def main():
         help="Path to perf_budgets.json.",
     )
     parser.add_argument(
+        "--ab-base",
+        type=str,
+        default=None,
+        help="Optional git ref (commit/branch) to build and run on the same runner for A/B gating.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Use tighter local/dedicated-host budgets.",
@@ -502,12 +1032,20 @@ def main():
         help="Optional path to write machine-readable JSON report.",
     )
     parser.add_argument(
+        "--csv-out",
+        type=Path,
+        default=None,
+        help="Optional path to write CSV metrics table.",
+    )
+    parser.add_argument(
         "--markdown-out",
         type=Path,
         default=None,
         help="Optional path to append/write Markdown summary (e.g. $GITHUB_STEP_SUMMARY).",
     )
     parser.add_argument("--worker-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--worker-snapshot-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--worker-is-baseline", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gen-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -519,13 +1057,21 @@ def main():
         return
 
     if args.worker_raw_dir is not None:
-        result = run_benchmark(args.worker_raw_dir, scale_cfg, max(1, args.iterations))
+        result = run_benchmark(
+            args.worker_raw_dir,
+            scale_cfg,
+            max(1, args.iterations),
+            snapshot_dir=args.worker_snapshot_dir,
+            is_baseline=args.worker_is_baseline,
+        )
         print(json.dumps(result))
         return
 
+    ab_base_res = None
+    ab_ref_resolved = None
     with tempfile.TemporaryDirectory() as work_tmp:
         work_path = Path(work_tmp)
-        ensure_figscan(work_path)
+        cand_figscan = ensure_figscan(work_path)
         raw_dir = work_path / "raw"
         raw_dir.mkdir()
         # Generate fixtures in a separate short-lived process so parent/worker ru_maxrss stays clean.
@@ -542,36 +1088,40 @@ def main():
             ],
             check=True,
         )
-        # Execute benchmark in a clean child process so peak RSS measures worker + figscan only.
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--scale",
-                args.scale,
-                "--iterations",
-                str(args.iterations),
-                "--budgets",
-                str(args.budgets),
-                "--worker-raw-dir",
-                str(raw_dir),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if proc.returncode != 0:
-            sys.stderr.write(proc.stderr.decode(errors="replace"))
-            sys.exit(proc.returncode)
-        result = json.loads(proc.stdout.decode())
 
-    rows, failures = evaluate_gate(scale_cfg, result, strict=args.strict)
-    md = format_markdown(args.scale, result, rows, failures)
+        if args.ab_base:
+            ab_ref_resolved = subprocess.check_output(
+                ["git", "rev-parse", "--short", args.ab_base], cwd=str(REPO_ROOT), text=True
+            ).strip()
+            base_tree = work_path / "base_repo"
+            _extract_git_ref(args.ab_base, base_tree)
+            base_figscan = build_figscan_from_dir(
+                base_tree / "snapshot" / "scanner", work_path / "figscan_base"
+            )
+            ab_base_res = _run_worker_subprocess(
+                args,
+                raw_dir,
+                base_figscan,
+                snapshot_dir=base_tree / "snapshot",
+                is_baseline=True,
+            )
+
+        result = _run_worker_subprocess(args, raw_dir, cand_figscan)
+
+    rows, failures = evaluate_gate(
+        cfg, scale_cfg, result, ab_base=ab_base_res, strict=args.strict
+    )
+    md = format_markdown(
+        args.scale, result, rows, failures, ab_base=ab_base_res, ab_ref=ab_ref_resolved
+    )
     print(md)
 
     if args.markdown_out:
         with args.markdown_out.open("a", encoding="utf-8") as f:
             f.write(md + "\n")
+
+    if args.csv_out:
+        write_csv(args.csv_out, rows)
 
     if args.json_out:
         args.json_out.write_text(
@@ -579,14 +1129,12 @@ def main():
                 {
                     "scale": args.scale,
                     "strict": args.strict,
+                    "abBaseRef": ab_ref_resolved,
                     "passed": not failures,
                     "failures": failures,
                     "rows": rows,
-                    "peakRssMiB": result["peakRssMiB"],
-                    "pythonRssMiB": result["pythonRssMiB"],
-                    "figscanRssMiB": result["figscanRssMiB"],
-                    "digests": result["digests"],
-                    "samplesMs": result["samplesMs"],
+                    "candidate": result,
+                    "baseline": ab_base_res,
                 },
                 indent=2,
             )

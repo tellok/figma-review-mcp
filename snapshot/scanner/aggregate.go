@@ -1,0 +1,563 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"hash"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+)
+
+type parsedChangeMeta struct {
+	id         string
+	change     string
+	afterSide  bool
+	nodeName   string
+	nodeType   string
+	beforePath [][2]string
+	afterPath  [][2]string
+}
+
+func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]string) (bool, error) {
+	p.skipWS()
+	if p.pos < len(p.b) && p.b[p.pos] == 'n' {
+		p.pos += 4
+		return false, nil
+	}
+	if p.pos >= len(p.b) || p.b[p.pos] != '{' {
+		return false, errors.New("expected {")
+	}
+	p.pos++
+	for {
+		p.skipWS()
+		if p.pos < len(p.b) && p.b[p.pos] == '}' {
+			p.pos++
+			return true, nil
+		}
+		k, err := p.parseStr()
+		if err != nil {
+			return false, err
+		}
+		p.skipWS()
+		p.pos++ // ':'
+		p.skipWS()
+		switch k {
+		case "name":
+			s, err := p.parseStr()
+			if err != nil {
+				return false, err
+			}
+			if outName != nil {
+				*outName = s
+			}
+		case "type":
+			s, err := p.parseStr()
+			if err != nil {
+				return false, err
+			}
+			if outType != nil {
+				*outType = s
+			}
+		case "path":
+			if p.b[p.pos] != '[' {
+				return false, errors.New("expected [")
+			}
+			p.pos++
+			*outPath = (*outPath)[:0]
+			for {
+				p.skipWS()
+				if p.b[p.pos] == ']' {
+					p.pos++
+					break
+				}
+				if p.b[p.pos] != '[' {
+					return false, errors.New("expected [")
+				}
+				p.pos++
+				p.skipWS()
+				pid, err := p.parseStr()
+				if err != nil {
+					return false, err
+				}
+				p.skipWS()
+				p.pos++ // ','
+				p.skipWS()
+				pname, err := p.parseStr()
+				if err != nil {
+					return false, err
+				}
+				p.skipWS()
+				p.pos++ // ']'
+				*outPath = append(*outPath, [2]string{pid, pname})
+				p.skipWS()
+				if p.b[p.pos] == ',' {
+					p.pos++
+				}
+			}
+		default:
+			if err := p.skipRawVal(); err != nil {
+				return false, err
+			}
+		}
+		p.skipWS()
+		if p.pos < len(p.b) && p.b[p.pos] == ',' {
+			p.pos++
+		}
+	}
+}
+
+func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) error {
+	m.id = ""
+	m.change = ""
+	m.afterSide = false
+	m.nodeName = ""
+	m.nodeType = ""
+	m.beforePath = m.beforePath[:0]
+	m.afterPath = m.afterPath[:0]
+	p := pyParser{b: raw}
+	p.skipWS()
+	if p.pos >= len(raw) || raw[p.pos] != '{' {
+		return errors.New("expected {")
+	}
+	p.pos++
+	var bName, bType, aName, aType string
+	var hasAfter bool
+	for {
+		p.skipWS()
+		if p.pos < len(raw) && raw[p.pos] == '}' {
+			break
+		}
+		k, err := p.parseStr()
+		if err != nil {
+			return err
+		}
+		p.skipWS()
+		p.pos++ // ':'
+		p.skipWS()
+		switch k {
+		case "after":
+			ok, err := parseSummaryInto(&p, &aName, &aType, &m.afterPath)
+			if err != nil {
+				return err
+			}
+			hasAfter = ok
+		case "before":
+			if !hasAfter || needBothPaths {
+				_, err := parseSummaryInto(&p, &bName, &bType, &m.beforePath)
+				if err != nil {
+					return err
+				}
+			} else {
+				if err := p.skipRawVal(); err != nil {
+					return err
+				}
+			}
+		case "change":
+			s, err := p.parseStr()
+			if err != nil {
+				return err
+			}
+			m.change = s
+		case "id":
+			s, err := p.parseStr()
+			if err != nil {
+				return err
+			}
+			m.id = s
+		default:
+			if err := p.skipRawVal(); err != nil {
+				return err
+			}
+		}
+		p.skipWS()
+		if p.pos < len(raw) && raw[p.pos] == ',' {
+			p.pos++
+		}
+	}
+	if hasAfter {
+		m.afterSide = true
+		m.nodeName = aName
+		m.nodeType = aType
+	} else {
+		m.afterSide = false
+		m.nodeName = bName
+		m.nodeType = bType
+	}
+	return nil
+}
+
+type filterParams struct {
+	DirA   string   `json:"a"`
+	DirB   string   `json:"b"`
+	Source string   `json:"source"`
+	Out    string   `json:"out"`
+	IDs    []string `json:"ids"`
+}
+
+func execFilter(p filterParams) (map[string]any, int, error) {
+	var cov []uint32
+	if p.DirA != "" && p.DirB != "" {
+		va, err := OpenVersionViewCached(p.DirA)
+		if err != nil {
+			return nil, 1, err
+		}
+		var vb *VersionView
+		if sameFile(filepath.Join(p.DirA, "index.idx"), filepath.Join(p.DirB, "index.idx")) {
+			var db *DeltaIndex
+			dp := filepath.Join(p.DirB, "delta.idx")
+			if _, err := os.Stat(dp); err == nil {
+				db, err = globalCache.GetDelta(dp)
+				if err != nil {
+					return nil, 1, err
+				}
+			}
+			vb = &VersionView{Base: va.Base, Delta: db}
+		} else {
+			vb, err = OpenVersionViewCached(p.DirB)
+			if err != nil {
+				return nil, 1, err
+			}
+		}
+		for _, id := range p.IDs {
+			_, oka := va.ByID(id)
+			_, okb := vb.ByID(id)
+			if !oka && !okb {
+				return nil, 3, errors.New("unknown scope")
+			}
+		}
+		rangesA := computeScope(va, p.IDs)
+		rangesB := computeScope(vb, p.IDs)
+		var covA, covB uint32
+		for _, r := range rangesA {
+			covA += r.end - r.start + 1
+		}
+		for _, r := range rangesB {
+			covB += r.end - r.start + 1
+		}
+		cov = []uint32{covA, covB}
+	}
+	sel := make(map[string]struct{}, len(p.IDs))
+	needles := make([][]byte, 0, len(p.IDs))
+	for _, id := range p.IDs {
+		if id != "" {
+			sel[id] = struct{}{}
+			needles = append(needles, []byte(`"`+id+`"`))
+		}
+	}
+
+	var matched [][]byte
+	var added, removed, modified int
+	var meta parsedChangeMeta
+	err := ReadChangesTable(p.Source, func(data []byte) error {
+		hit := false
+		for _, nd := range needles {
+			if bytes.Contains(data, nd) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return nil
+		}
+		if err := parseChangeRowFast(data, &meta, true); err != nil {
+			return err
+		}
+		ok := false
+		if _, found := sel[meta.id]; found {
+			ok = true
+		}
+		if !ok {
+			for _, pt := range meta.beforePath {
+				if _, found := sel[pt[0]]; found {
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok {
+			for _, pt := range meta.afterPath {
+				if _, found := sel[pt[0]]; found {
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok {
+			return nil
+		}
+		switch meta.change {
+		case "added":
+			added++
+		case "removed":
+			removed++
+		case "modified":
+			modified++
+		}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		matched = append(matched, cp)
+		return nil
+	})
+	if err != nil {
+		return nil, 1, err
+	}
+
+	var sw *sqlWriter
+	if len(matched) < 512 {
+		sw, err = newSmallSQLWriter(p.Out)
+	} else {
+		sw, err = newSQLWriter(p.Out)
+	}
+	if err != nil {
+		return nil, 1, err
+	}
+	idx := 0
+	var recBuf []byte
+	var vals [2]sqlVal
+	if _, err := sw.WriteTable("changes", ddlChanges, func() (int64, []byte, bool) {
+		if idx >= len(matched) {
+			return 0, nil, false
+		}
+		d := matched[idx]
+		idx++
+		vals[0] = svNull()
+		vals[1] = svBlob(d)
+		recBuf = encodeSQLRecord(recBuf, vals[:])
+		return int64(idx), recBuf, true
+	}); err != nil {
+		sw.f.Close()
+		return nil, 1, err
+	}
+	if err := sw.Close(); err != nil {
+		return nil, 1, err
+	}
+	res := map[string]any{"added": added, "removed": removed, "modified": modified}
+	if cov != nil {
+		res["coverage"] = cov
+		scopeOut := p.IDs
+		if scopeOut == nil {
+			scopeOut = []string{}
+		}
+		res["scope"] = scopeOut
+		res["complete"] = true
+	}
+	return res, 0, nil
+}
+
+type groupKey struct {
+	has  bool
+	id   string
+	name string
+}
+
+type groupStat struct {
+	count int
+	first int
+}
+
+type groupEntry struct {
+	k     groupKey
+	count int
+	first int
+}
+
+type hashingWriter struct {
+	w io.Writer
+	h hash.Hash
+	n int64
+}
+
+func (hw *hashingWriter) Write(p []byte) (int, error) {
+	n, err := hw.w.Write(p)
+	if n > 0 {
+		hw.h.Write(p[:n])
+		hw.n += int64(n)
+	}
+	return n, err
+}
+
+// topGroups mirrors Python collections.Counter.most_common(30):
+// descending count, with ties broken by first-seen insertion order.
+func topGroups(m map[groupKey]groupStat) map[string]any {
+	list := make([]groupEntry, 0, len(m))
+	total := 0
+	for k, st := range m {
+		list = append(list, groupEntry{k: k, count: st.count, first: st.first})
+		total += st.count
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].count != list[j].count {
+			return list[i].count > list[j].count
+		}
+		return list[i].first < list[j].first
+	})
+	limit := len(list)
+	if limit > 30 {
+		limit = 30
+	}
+	items := make([]map[string]any, limit)
+	topSum := 0
+	for i := 0; i < limit; i++ {
+		topSum += list[i].count
+		if list[i].k.has {
+			items[i] = map[string]any{"id": list[i].k.id, "name": list[i].k.name, "count": list[i].count}
+		} else {
+			items[i] = map[string]any{"id": nil, "name": nil, "count": list[i].count}
+		}
+	}
+	return map[string]any{
+		"groups":           len(list),
+		"truncated":        limit < len(list),
+		"remainingChanges": total - topSum,
+		"items":            items,
+	}
+}
+
+type aggParams struct {
+	DirA     string `json:"a"`
+	DirB     string `json:"b"`
+	DB       string `json:"db"`
+	Out      string `json:"out"`
+	Expected int    `json:"expected"`
+}
+
+func execAggregate(p aggParams) (map[string]any, error) {
+	va, err := OpenVersionViewCached(p.DirA)
+	if err != nil {
+		return nil, err
+	}
+	var vb *VersionView
+	if sameFile(filepath.Join(p.DirA, "index.idx"), filepath.Join(p.DirB, "index.idx")) {
+		var db *DeltaIndex
+		dp := filepath.Join(p.DirB, "delta.idx")
+		if _, err := os.Stat(dp); err == nil {
+			db, err = globalCache.GetDelta(dp)
+			if err != nil {
+				return nil, err
+			}
+		}
+		vb = &VersionView{Base: va.Base, Delta: db}
+	} else {
+		vb, err = OpenVersionViewCached(p.DirB)
+		if err != nil {
+			return nil, err
+		}
+	}
+	trees := [2]*VersionView{va, vb}
+	kindCache := [2]map[string]string{make(map[string]string, 1024), make(map[string]string, 1024)}
+	getKind := func(side int, nid string) string {
+		if k, ok := kindCache[side][nid]; ok {
+			return k
+		}
+		var k string
+		if n, ok := trees[side].ByID(nid); ok {
+			k = n.Kind
+		}
+		if len(kindCache[side]) < 16384 {
+			kindCache[side][nid] = k
+		}
+		return k
+	}
+
+	outFile, err := os.Create(p.Out)
+	if err != nil {
+		return nil, err
+	}
+	defer outFile.Close()
+	bw := bufio.NewWriterSize(outFile, 128<<10)
+	hw := &hashingWriter{w: bw, h: sha256.New()}
+	gz, err := gzip.NewWriterLevel(hw, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+
+	frames := make(map[groupKey]groupStat)
+	components := make(map[groupKey]groupStat)
+	kinds := make(map[string]int)
+	types := make(map[string]int)
+	totalRows := 0
+	nl := []byte{'\n'}
+	var meta parsedChangeMeta
+
+	err = ReadChangesTable(p.DB, func(raw []byte) error {
+		if err := parseChangeRowFast(raw, &meta, false); err != nil {
+			return err
+		}
+		side := 0
+		path := meta.beforePath
+		if meta.afterSide {
+			side = 1
+			path = meta.afterPath
+		}
+		kinds[meta.change]++
+		types[meta.nodeType]++
+		totalRows++
+
+		var frame, comp groupKey
+		if meta.nodeType == "FRAME" {
+			frame = groupKey{has: true, id: meta.id, name: truncateRunes(meta.nodeName, 100)}
+		}
+		if meta.nodeType == "COMPONENT" || meta.nodeType == "COMPONENT_SET" || meta.nodeType == "INSTANCE" {
+			comp = groupKey{has: true, id: meta.id, name: truncateRunes(meta.nodeName, 100)}
+		}
+		if !frame.has || !comp.has {
+			for i := len(path) - 1; i >= 0; i-- {
+				pt := path[i]
+				pk := getKind(side, pt[0])
+				if !frame.has && pk == "FRAME" {
+					frame = groupKey{has: true, id: pt[0], name: truncateRunes(pt[1], 100)}
+				}
+				if !comp.has && (pk == "COMPONENT" || pk == "COMPONENT_SET" || pk == "INSTANCE") {
+					comp = groupKey{has: true, id: pt[0], name: truncateRunes(pt[1], 100)}
+				}
+				if frame.has && comp.has {
+					break
+				}
+			}
+		}
+		if st, ok := frames[frame]; ok {
+			st.count++
+			frames[frame] = st
+		} else {
+			frames[frame] = groupStat{count: 1, first: len(frames)}
+		}
+		if st, ok := components[comp]; ok {
+			st.count++
+			components[comp] = st
+		} else {
+			components[comp] = groupStat{count: 1, first: len(components)}
+		}
+		if _, err := gz.Write(raw); err != nil {
+			return err
+		}
+		_, err := gz.Write(nl)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, err
+	}
+	if totalRows != p.Expected {
+		return nil, errors.New("row count mismatch")
+	}
+	return map[string]any{
+		"rows":        p.Expected,
+		"byChange":    kinds,
+		"byNodeType":  types,
+		"byFrame":     topGroups(frames),
+		"byComponent": topGroups(components),
+		"sha256":      hex.EncodeToString(hw.h.Sum(nil)),
+		"bytes":       hw.n,
+	}, nil
+}

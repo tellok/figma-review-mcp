@@ -21,15 +21,19 @@ from pathlib import Path
 from aggregate import report
 from engine import (
     RESERVE,
+    _auto_migrate_enabled,
     _db_has_main_spans,
     attributes,
     brief,
+    cleanup_upgrade_temps,
     compare,
     connect,
     digest,
     encode,
     lookup_pos_meta,
+    needs_upgrade,
     snapshot,
+    upgrade_version_dir,
 )
 from prewarm import Scheduler, retry_seconds
 
@@ -52,45 +56,49 @@ _RE_NID = re.compile(r"[0-9I:;_-]{1,160}")
 
 
 class _BoundedLRU:
-    __slots__ = ("_cap", "_data")
+    __slots__ = ("_cap", "_max_bytes", "_bytes", "_data")
 
-    def __init__(self, cap):
+    def __init__(self, cap, max_bytes=None):
         self._cap = cap
+        self._max_bytes = max_bytes
+        self._bytes = 0
         self._data = OrderedDict()
 
     def get(self, key):
-        val = self._data.get(key)
-        if val is not None:
+        entry = self._data.get(key)
+        if entry is not None:
             self._data.move_to_end(key)
-        return val
+            return entry[0]
+        return None
 
-    def put(self, key, val):
-        self._data[key] = val
-        self._data.move_to_end(key)
-        if len(self._data) > self._cap:
-            self._data.popitem(last=False)
+    def put(self, key, val, size=0):
+        old = self._data.pop(key, None)
+        if old is not None:
+            self._bytes -= old[1]
+        self._data[key] = (val, size)
+        self._bytes += size
+        while len(self._data) > self._cap or (
+            self._max_bytes is not None
+            and self._bytes > self._max_bytes
+            and len(self._data) > 1
+        ):
+            _, (_, evicted_sz) = self._data.popitem(last=False)
+            self._bytes -= evicted_sz
+
+    def drop_prefix(self, prefix):
+        for k in [k for k in self._data if isinstance(k, tuple) and k and str(k[0]).startswith(prefix)]:
+            _, sz = self._data.pop(k)
+            self._bytes -= sz
+
+    def clear(self):
+        self._data.clear()
+        self._bytes = 0
 
 
-_json_cache = _BoundedLRU(128)
-_page_cache = _BoundedLRU(256)
-_resp_cache = _BoundedLRU(256)
-_dep_cache = _BoundedLRU(512)
-_ro_conns = OrderedDict()
-
-
-def _get_ro_conn(db_path, st):
-    key = (str(db_path), st.st_ino, st.st_size, st.st_mtime_ns)
-    conn = _ro_conns.get(key)
-    if conn is not None:
-        _ro_conns.move_to_end(key)
-        return conn
-    conn = sqlite3.connect("file:" + str(db_path) + "?mode=ro", uri=True)
-    _ro_conns[key] = conn
-    if len(_ro_conns) > 4:
-        _, old = _ro_conns.popitem(last=False)
-        with contextlib.suppress(Exception):
-            old.close()
-    return conn
+_json_cache = _BoundedLRU(64, max_bytes=2 << 20)
+_page_cache = _BoundedLRU(128, max_bytes=4 << 20)
+_resp_cache = _BoundedLRU(128, max_bytes=4 << 20)
+_dep_cache = _BoundedLRU(256, max_bytes=256 << 10)
 
 
 @lru_cache(maxsize=64)
@@ -140,28 +148,33 @@ def _read_json_cached(path, st=None):
     if cached is not None:
         return cached
     with open(path, "rb") as f:
-        data = json.loads(f.read().decode())
-    _json_cache.put(ckey, data)
+        raw = f.read()
+    data = json.loads(raw.decode())
+    _json_cache.put(ckey, data, size=len(raw) * 2)
     return data
 
 
 def _read_page_cached(db_path, st, offset, limit):
-    ckey = (str(db_path), st.st_ino, st.st_size, st.st_mtime_ns, offset, limit)
+    ckey = (os.fspath(db_path), st.st_ino, st.st_size, st.st_mtime_ns, offset, limit)
     cached = _page_cache.get(ckey)
     if cached is not None:
         return cached
     rows = []
     size = 0
-    db = _get_ro_conn(db_path, st)
-    for (data,) in db.execute(
-        "SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
-        (offset, limit),
-    ):
-        if rows and size + len(data) > 48000:
-            break
-        rows.append(json.loads(data.decode()))
-        size += len(data)
-    _page_cache.put(ckey, rows)
+    # Open a thread-owned read-only connection per cache miss and close immediately
+    # so SQLite connections are never shared across threads or leak FDs.
+    with contextlib.closing(
+        sqlite3.connect("file:" + os.fspath(db_path) + "?mode=ro", uri=True)
+    ) as db:
+        for (data,) in db.execute(
+            "SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?",
+            (offset, limit),
+        ):
+            if rows and size + len(data) > 48000:
+                break
+            rows.append(json.loads(data.decode()))
+            size += len(data)
+    _page_cache.put(ckey, rows, size=size * 2)
     return rows
 
 
@@ -189,11 +202,12 @@ def cache_groups():
 
 def remove_group(group):
     for entry in group:
-        if entry.suffix == ".db":
-            s = str(entry)
-            for k in [k for k in _ro_conns if k[0] == s]:
-                with contextlib.suppress(Exception):
-                    _ro_conns.pop(k).close()
+        prefix = os.fspath(entry)
+        stem_prefix = os.fspath(entry.with_suffix("")) if entry.suffix else prefix
+        _json_cache.drop_prefix(prefix)
+        _page_cache.drop_prefix(prefix)
+        _resp_cache.drop_prefix(stem_prefix)
+        _dep_cache.drop_prefix(prefix)
         try:
             if entry.is_dir():
                 shutil.rmtree(entry)
@@ -231,7 +245,9 @@ def reclaim(required=(), pressure=False):
     dependencies = {}
     for group in groups:
         for p in group:
-            if p.suffix == ".json":
+            if p.is_dir():
+                cleanup_upgrade_temps(p)
+            elif p.suffix == ".json":
                 for ver in _dep_versions(p):
                     dependencies.setdefault(p.parent / ver, []).append(group)
     for group in groups:
@@ -252,6 +268,68 @@ def reclaim(required=(), pressure=False):
 
 def cleanup():
     reclaim()
+
+
+MIGRATE_MAX_PER_SWEEP = 2
+
+
+def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
+    """Progressively upgrade legacy cache directories when the worker is idle.
+
+    Upgrades full checkpoints before deltas, respects disk reserve, yields immediately
+    to foreground jobs, and never holds the RPC lock during Go indexing.
+    """
+    if not _auto_migrate_enabled() or not ROOT.is_dir():
+        return 0
+    if not pending.empty():
+        return 0
+    try:
+        if shutil.disk_usage(ROOT).free < RESERVE:
+            return 0
+    except OSError:
+        return 0
+    with lock:
+        protected = set(streams) | {p.parent for _, p in tickets.values()}
+        candidates = []
+        for group in cache_groups():
+            entry = group[0]
+            if (
+                entry.is_dir()
+                and entry.name.isdecimal()
+                and entry not in protected
+                and needs_upgrade(entry)
+            ):
+                try:
+                    mtime = entry.stat().st_mtime_ns
+                except OSError:
+                    continue
+                is_delta = (entry / "delta.db").exists()
+                candidates.append((is_delta, -mtime, entry))
+    if not candidates:
+        return 0
+    # Upgrade full checkpoints first (False < True), newest accessed first.
+    candidates.sort()
+    upgraded = 0
+    for _, _, entry in candidates:
+        if upgraded >= max_dirs or not pending.empty():
+            break
+        try:
+            if shutil.disk_usage(ROOT).free < RESERVE:
+                break
+        except OSError:
+            break
+        res = upgrade_version_dir(entry, min_free=RESERVE)
+        if res.get("upgraded"):
+            upgraded += 1
+            print(
+                "migrate",
+                entry.parent.name[:10],
+                entry.name,
+                res.get("indexMode"),
+                res.get("upgradeMs"),
+                flush=True,
+            )
+    return upgraded
 
 
 def prepare(root, key, versions, token, paths, progress, warm=False):
@@ -336,13 +414,20 @@ def warm_submit(token, args):
 
 def worker():
     next_cleanup = 0
+    next_migrate = 0
     while True:
-        if time.monotonic() >= next_cleanup:
+        now_m = time.monotonic()
+        if now_m >= next_cleanup:
             with lock, contextlib.suppress(OSError):
                 cleanup()
-            next_cleanup = time.monotonic() + 300
+            next_cleanup = now_m + 300
+        if now_m >= next_migrate and pending.empty():
+            moved = 0
+            with contextlib.suppress(OSError):
+                moved = migrate_legacy_cache()
+            next_migrate = time.monotonic() + (10 if moved else 300)
         try:
-            job, root, params, token, warm = pending.get(timeout=300)
+            job, root, params, token, warm = pending.get(timeout=10 if next_migrate <= time.monotonic() + 10 else 300)
         except queue.Empty:
             continue
 
@@ -738,15 +823,29 @@ def _dispatch_encoded(name, a, token):
                     root_s = os.fspath(ROOT) + "/" + ns
                     job = _job_hash(ns, key, (fv, tv), paths, ids)
                     base_job = root_s + "/" + job
-                    st_status = _stat_or_none(base_job + ".json")
-                    st_db = _stat_or_none(base_job + ".db")
+                    status_s = base_job + ".json"
+                    db_s = base_job + ".db"
+                    fv_s = root_s + "/" + fv
+                    tv_s = root_s + "/" + tv
+                    st_status = _stat_or_none(status_s)
+                    st_db = _stat_or_none(db_s)
+                    st_fv = _stat_or_none(fv_s)
+                    st_tv = _stat_or_none(tv_s)
                     if (
                         st_status is not None
                         and st_db is not None
-                        and os.path.exists(root_s + "/" + fv)
-                        and os.path.exists(root_s + "/" + tv)
+                        and st_fv is not None
+                        and st_tv is not None
                         and (view != "summary" or os.path.exists(base_job + ".gz"))
                     ):
+                        now = time.time()
+                        st_root = _stat_or_none(root_s)
+                        if st_root is not None:
+                            _touch_throttled(root_s, st_root, now)
+                        st_status = _touch_throttled(status_s, st_status, now)
+                        st_db = _touch_throttled(db_s, st_db, now)
+                        _touch_throttled(fv_s, st_fv, now)
+                        _touch_throttled(tv_s, st_tv, now)
                         fast_key = (
                             base_job,
                             st_status.st_ino,
@@ -765,7 +864,7 @@ def _dispatch_encoded(name, a, token):
                         answer = dispatch(name, a, token)
                         data = encode(answer)
                         if answer.get("cacheHit"):
-                            _resp_cache.put(fast_key, (answer, data))
+                            _resp_cache.put(fast_key, (answer, data), size=len(data))
                         return answer, data
     answer = dispatch(name, a, token)
     return answer, encode(answer)

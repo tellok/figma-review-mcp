@@ -46,7 +46,7 @@ class _HashingFile:
 
 
 def report(dirs, dbfile, output, expected):
-    if (dirs[0] / "index.idx").is_file() and (dirs[1] / "index.idx").is_file():
+    if engine.has_current_idx(dirs[0]) and engine.has_current_idx(dirs[1]):
         ok, _, res, err = engine._figscan_call(
             "aggregate",
             {
