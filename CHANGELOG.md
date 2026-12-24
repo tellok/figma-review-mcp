@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.2.4
+
+### Patch Changes
+
+- 465859e: Include the full Go scanner module in the Worker image. This release delivers faster indexing, filtering and report generation, correct concurrent pagination, and crash-safe cache migration with cross-process locking. The preceding 1.2.3 image build did not publish.
+
 ## 1.2.3
 
 ### Patch Changes
