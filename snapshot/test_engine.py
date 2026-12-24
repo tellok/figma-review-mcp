@@ -2303,6 +2303,445 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
             for k, v in biz_meta.items():
                 self.assertEqual(repaired[k], v)
 
+    def test_cross_process_cleanup_publish_race_and_crash_lock_recovery(self):
+        """Regression for Codex P1 cross-process race: cleanup A paused after reading
+        missing index.gen (before Path.iterdir/os.listdir) vs subprocess B publishing
+        index.gen + mirroring index.db + SIGKILL + reap, plus crash lock release,
+        same-thread re-entrancy, .mirror.active ENOSPC abort, and Go delta mismatch check."""
+        import errno
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
 
+        def make_legacy_and_v2_pair(root):
+            def doc_with(val2):
+                children = [
+                    {
+                        "id": str(i),
+                        "name": f"T{i}",
+                        "type": "TEXT",
+                        "characters": val2 if i == 2 else str(i),
+                    }
+                    for i in range(1, 101)
+                ]
+                return {
+                    "version": "100",
+                    "lastModified": "2026-01-01T00:00:00Z",
+                    "document": {
+                        "id": "0:0",
+                        "name": "Doc",
+                        "type": "DOCUMENT",
+                        "children": children,
+                    },
+                }
 
+            v100 = root / "100"
+            v101 = root / "101"
+            v103 = root / "103"
+            for d in (v100, v101, v103):
+                d.mkdir(parents=True, exist_ok=True)
+            d100 = doc_with("A longer value")
+            d101 = doc_with("B")
+            d101["version"] = "101"
+            d103 = doc_with("B")
+            d103["version"] = "103"
+            (v100 / "file.json").write_bytes(engine.encode(d100))
+            (v101 / "file.json").write_bytes(engine.encode(d101))
+            (v103 / "file.json").write_bytes(engine.encode(d103))
 
+            # Build independent v2 full base v103 FIRST (same content as v101, shifted offsets vs v100).
+            info3 = engine.build_index(v103, "103")
+            (v103 / "info.json").write_bytes(engine.encode(info3))
+            self.assertFalse(engine.is_delta_dir(v103))
+
+            # Build legacy v100 and legacy sparse delta v101 sharing index.db inode.
+            with contextlib.closing(sqlite3.connect(v100 / "index.db")) as db0:
+                info0 = engine.index_file(v100 / "file.json", db0, "100")
+            (v100 / "info.json").write_bytes(engine.encode(info0))
+            os.link(v100 / "index.db", v101 / "index.db")
+            with (
+                contextlib.closing(sqlite3.connect(v101 / "index.db")) as base_db,
+                contextlib.closing(sqlite3.connect(v101 / "delta.db")) as dlt_db,
+            ):
+                info1 = engine.index_file(v101 / "file.json", dlt_db, "101", base_db)
+            (v101 / "info.json").write_bytes(engine.encode(info1))
+
+            self.assertTrue(os.path.samefile(v100 / "index.db", v101 / "index.db"))
+            self.assertTrue(engine.needs_upgrade(v101))
+            return v100, v101, v103
+
+        def verify_first_read_and_compare(v103, v101, out_db):
+            with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                with (
+                    contextlib.closing(engine.connect(v101)) as db,
+                    (v101 / "file.json").open("rb") as raw,
+                ):
+                    row = db.execute("SELECT * FROM nodes WHERE id='3'").fetchone()
+                    self.assertIsNotNone(row)
+                    val = engine.attributes(raw, row)["characters"]
+                    self.assertEqual(val, "3")
+                out_db.unlink(missing_ok=True)
+                cmp = engine.compare(v103, v101, out_db)
+                self.assertEqual(
+                    (cmp["added"], cmp["removed"], cmp["modified"]), (0, 0, 0)
+                )
+
+        def spawn_publish_then_kill(v101, v103):
+            script = f"""
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, {json.dumps(str(Path(__file__).resolve().parent))})
+import engine
+target = Path({json.dumps(str(v101))})
+base = Path({json.dumps(str(v103))})
+orig_replace = os.replace
+def kill_mid_mirror(src, dst):
+    res = orig_replace(src, dst)
+    if Path(dst) == target / "index.db":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return res
+os.replace = kill_mid_mirror
+engine.upgrade_version_dir(target, base_dir=base)
+"""
+            return subprocess.Popen(
+                [sys.executable, "-c", script],
+                env=os.environ.copy(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+        # Case 1: Primary cross-process flock mutual exclusion.
+        # Process A enters cleanup_upgrade_temps, reads missing index.gen, pauses right inside
+        # Path.iterdir() (with os.listdir audit observation). Subprocess B attempts upgrade_version_dir
+        # and MUST block on .upgrade.lock until A exits; then B publishes index.gen, mirrors index.db,
+        # gets SIGKILLed and reaped. First read + compare + subsequent cleanup must all succeed!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, v101, v103 = make_legacy_and_v2_pair(root)
+            in_iterdir = threading.Event()
+            resume_a = threading.Event()
+            listdir_seen = []
+            orig_iterdir = Path.iterdir
+
+            def paused_iterdir(self_p):
+                if self_p == v101:
+                    in_iterdir.set()
+                    self.assertTrue(resume_a.wait(timeout=15))
+                return orig_iterdir(self_p)
+
+            def audit_hook(event, args):
+                if event == "os.listdir" and args and os.fspath(args[0]) == os.fspath(v101):
+                    listdir_seen.append(True)
+
+            sys.addaudithook(audit_hook)
+            a_result = []
+
+            def run_a():
+                with patch.object(Path, "iterdir", paused_iterdir):
+                    a_result.append(engine.cleanup_upgrade_temps(v101))
+
+            th = threading.Thread(target=run_a)
+            th.start()
+            self.assertTrue(in_iterdir.wait(timeout=10))
+
+            # Spawn independent subprocess B while A holds .upgrade.lock paused before iterdir.
+            proc_b = spawn_publish_then_kill(v101, v103)
+            time.sleep(0.35)
+            # B must still be alive waiting on flock and must NOT have committed index.gen yet.
+            self.assertIsNone(proc_b.poll())
+            self.assertFalse((v101 / engine.INDEX_GEN_FILE).exists())
+
+            resume_a.set()
+            th.join(timeout=10)
+            self.assertEqual(a_result, [0])
+            self.assertTrue(listdir_seen)
+
+            # Now B acquires flock, commits index.gen, replaces top-level index.db, and SIGKILLs itself.
+            proc_b.communicate(timeout=20)
+            self.assertEqual(proc_b.returncode, -9)
+            self.assertTrue((v101 / engine.INDEX_GEN_FILE).is_file())
+            self.assertTrue((v101 / engine._MIRROR_STATE_FILE).is_file())
+            self.assertEqual(len(list(v101.glob(".idxgen.*"))), 1)
+
+            # First read & compare immediately after SIGKILL (no retry, no auto-migrate) must succeed!
+            verify_first_read_and_compare(v103, v101, root / "cmp1.db")
+
+            # Kernel released B's flock on SIGKILL -> next cleanup acquires lock immediately,
+            # completes mirroring, clears .mirror.active, keeps the valid generation.
+            engine.cleanup_upgrade_temps(v101)
+            self.assertFalse((v101 / engine._MIRROR_STATE_FILE).exists())
+            self.assertEqual(len(list(v101.glob(".idxgen.*"))), 1)
+            self.assertEqual(len(list(v101.glob(".*tmp*"))), 0)
+            verify_first_read_and_compare(v103, v101, root / "cmp2.db")
+
+        # Case 2: Defense-in-depth pre-delete re-check even if another writer bypassed flock.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, v101, v103 = make_legacy_and_v2_pair(root)
+            orig_iterdir = Path.iterdir
+            spawned = {"done": False}
+
+            class _NoopLock:
+                def acquire(self, blocking=True):
+                    return True
+
+                def release(self):
+                    pass
+
+            def race_iterdir(self_p):
+                if self_p == v101 and not spawned["done"]:
+                    spawned["done"] = True
+                    # While cleanup A already saw index.gen=missing, subprocess B publishes,
+                    # mirrors index.db, gets SIGKILLed and reaped BEFORE A lists the directory!
+                    p = spawn_publish_then_kill(v101, v103)
+                    p.communicate(timeout=20)
+                    self.assertEqual(p.returncode, -9)
+                return orig_iterdir(self_p)
+
+            with (
+                patch.object(engine, "_get_upgrade_lock", return_value=_NoopLock()),
+                patch.object(Path, "iterdir", race_iterdir),
+            ):
+                engine.cleanup_upgrade_temps(v101)
+
+            # Defense-in-depth re-check MUST retain B's valid committed generation!
+            self.assertTrue((v101 / engine.INDEX_GEN_FILE).is_file())
+            self.assertEqual(len(list(v101.glob(".idxgen.*"))), 1)
+            verify_first_read_and_compare(v103, v101, root / "cmp_dod.db")
+
+        # Case 3: Nested same-thread re-entrancy + clean flock release across processes.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, v101, v103 = make_legacy_and_v2_pair(root)
+            with engine._get_upgrade_lock(v101):
+                self.assertEqual(engine.cleanup_upgrade_temps(v101), 0)
+                res = engine.upgrade_version_dir(v101, base_dir=v103)
+                self.assertTrue(res.get("upgraded"))
+                self.assertEqual(engine.cleanup_upgrade_temps(v101), 0)
+            # After exiting the outer lock, an independent process must immediately get LOCK_NB.
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import fcntl, os; fd=os.open({json.dumps(str(v101 / engine._UPGRADE_LOCK_FILE))}, os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); os.close(fd)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        # Case 4: _sync_top_level_links must abort without mutating top-level files if .mirror.active fails (ENOSPC).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, v101, v103 = make_legacy_and_v2_pair(root)
+            orig_idx_ino = (v101 / "index.db").stat().st_ino
+            orig_dlt_ino = (v101 / "delta.db").stat().st_ino
+            fake_gen = v101 / ".idxgen.1.1.1"
+            fake_gen.mkdir()
+            os.link(v103 / "index.db", fake_gen / "index.db")
+            os.link(v103 / "index.idx", fake_gen / "index.idx")
+            orig_write = engine._write_file_durable
+
+            def fail_mirror_marker(p, data):
+                if Path(p) == v101 / engine._MIRROR_STATE_FILE:
+                    raise OSError(errno.ENOSPC, "ENOSPC")
+                return orig_write(p, data)
+
+            with patch.object(engine, "_write_file_durable", fail_mirror_marker):
+                self.assertFalse(engine._sync_top_level_links(v101, fake_gen, False))
+            self.assertEqual((v101 / "index.db").stat().st_ino, orig_idx_ino)
+            self.assertEqual((v101 / "delta.db").stat().st_ino, orig_dlt_ino)
+
+        # Case 5: Go resolveIndexDir (genPtrMissing) must reject mixed top-level delta.db without delta.idx.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, v101, v103 = make_legacy_and_v2_pair(root)
+            mixed = root / "104"
+            mixed.mkdir()
+            os.link(v103 / "file.json", mixed / "file.json")
+            os.link(v103 / "index.db", mixed / "index.db")
+            os.link(v103 / "index.idx", mixed / "index.idx")
+            os.link(v101 / "delta.db", mixed / "delta.db")  # delta.db WITHOUT delta.idx!
+            ok, _, _, err = engine._figscan_call(
+                "diff",
+                {"a": str(v103), "b": str(mixed), "out": str(root / "mixed.db")},
+            )
+            self.assertFalse(ok)
+            self.assertIn("mixed", (err or "").lower())
+
+    def test_service_handler_parse_request_and_connection_close(self):
+        """Regression for Handler.parse_request: malformed headers after valid headers must
+        return HTTP 400 (never fall back to super().parse_request() on partially consumed rfile),
+        and comma-separated Connection: close must emit Connection: close and close socket."""
+        import socket
+        import threading
+        import service
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "test.sock"
+            srv = service.Server(str(sock_path), service.Handler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Valid header followed by malformed header -> must return HTTP 400 (never 200 or hang).
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5)
+                    s.connect(str(sock_path))
+                    s.sendall(
+                        b"POST /rpc HTTP/1.1\r\n"
+                        b"Host: localhost\r\n"
+                        b"Content-Length: 2\r\n"
+                        b"MalformedHeaderWithoutColon\r\n"
+                        b"\r\n"
+                        b"{}"
+                    )
+                    resp = b""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp[:120])
+
+                # 2. Comma-separated Connection: keep-alive, close -> must include Connection: close and EOF.
+                body = b'{"name":"unknown","args":{}}'
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5)
+                    s.connect(str(sock_path))
+                    s.sendall(
+                        f"POST /rpc HTTP/1.1\r\n"
+                        f"Host: localhost\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"X-Figma-Token: tok\r\n"
+                        f"Connection: keep-alive, close\r\n"
+                        f"\r\n".encode("ascii")
+                        + body
+                    )
+                    resp = b""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                head, _, _ = resp.partition(b"\r\n\r\n")
+                self.assertIn(b"HTTP/1.1 200 OK", head)
+                self.assertIn(b"Connection: close", head)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_path_upgrade_lock_exception_safety_and_blocking_eagain(self):
+        """Regression for _PathUpgradeLock: OSError/BaseException in lock_path.exists()
+        must never leak _rlock; blocking=True on BlockingIOError/EAGAIN (including inode
+        replacement exhaustion) must raise and never allow __enter__ to run unlocked."""
+        import errno
+        import fcntl
+        import os
+        import threading
+
+        def assert_rlock_not_leaked(lk):
+            other_acquired = []
+
+            def probe():
+                ok = lk.acquire(blocking=False)
+                other_acquired.append(ok)
+                if ok:
+                    lk.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=5)
+            self.assertEqual(other_acquired, [True])
+            self.assertEqual(lk._depth, 0)
+            self.assertIsNone(lk._fd)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lk = engine._PathUpgradeLock(d)
+
+            # 1. lock_path.exists() raising OSError(EIO) -> suppressed for orig_stat, lock still works;
+            #    and if os.open also fails, _rlock is cleanly released (no leak).
+            orig_exists = Path.exists
+            orig_open = os.open
+
+            def fail_exists_eio(self_p):
+                if self_p == d / engine._UPGRADE_LOCK_FILE:
+                    raise OSError(errno.EIO, "simulated exists EIO")
+                return orig_exists(self_p)
+
+            def fail_open_eio(path, *args, **kwargs):
+                if Path(path) == d / engine._UPGRADE_LOCK_FILE:
+                    raise OSError(errno.EIO, "simulated open EIO")
+                return orig_open(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "exists", fail_exists_eio),
+                patch.object(os, "open", fail_open_eio),
+            ):
+                with self.assertRaises(OSError):
+                    lk.acquire(blocking=True)
+            assert_rlock_not_leaked(lk)
+
+            # 2. Unexpected BaseException inside lock_path.exists() -> _rlock still released!
+            def fail_exists_runtime(self_p):
+                if self_p == d / engine._UPGRADE_LOCK_FILE:
+                    raise RuntimeError("unexpected exists failure")
+                return orig_exists(self_p)
+
+            with patch.object(Path, "exists", fail_exists_runtime):
+                with self.assertRaises(RuntimeError):
+                    lk.acquire(blocking=True)
+            assert_rlock_not_leaked(lk)
+
+            # 3. blocking=True receiving BlockingIOError (from flock or inode-replacement EAGAIN):
+            #    MUST raise (never return False) and __enter__ MUST NOT enter body unlocked!
+            with patch.object(
+                fcntl,
+                "flock",
+                side_effect=BlockingIOError(errno.EAGAIN, "simulated EAGAIN"),
+            ):
+                with self.assertRaises(BlockingIOError):
+                    lk.acquire(blocking=True)
+                entered = False
+                with self.assertRaises(BlockingIOError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)
+                # blocking=False on BlockingIOError cleanly returns False.
+                self.assertFalse(lk.acquire(blocking=False))
+            assert_rlock_not_leaked(lk)
+
+            # 4. Inode-replacement loop exhausting 4 retries (raises OSError(EAGAIN) == BlockingIOError):
+            #    blocking=True MUST raise and __enter__ MUST NOT enter unlocked!
+            orig_stat = os.stat
+            fake_ino = {"n": 999999}
+
+            def mismatched_stat(path, *args, **kwargs):
+                st = orig_stat(path, *args, **kwargs)
+                if Path(path) == d / engine._UPGRADE_LOCK_FILE:
+                    fake_ino["n"] += 1
+                    return os.stat_result(
+                        (st.st_mode, fake_ino["n"], st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+                return st
+
+            with patch.object(os, "stat", mismatched_stat):
+                entered = False
+                with self.assertRaises(BlockingIOError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)
+                self.assertFalse(lk.acquire(blocking=False))
+            assert_rlock_not_leaked(lk)
+
+            # 5. __enter__ defensive guard if acquire(blocking=True) ever returns False.
+            with patch.object(lk, "acquire", return_value=False):
+                entered = False
+                with self.assertRaises(OSError):
+                    with lk:
+                        entered = True
+                self.assertFalse(entered)

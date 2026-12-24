@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 )
 
 const (
@@ -654,20 +655,50 @@ func (w *sqlWriter) Close() error {
 	return w.f.Close()
 }
 
+var (
+	changesReadMu  sync.Mutex
+	changesReadBuf []byte
+)
+
 // ReadChangesTable streams `SELECT data FROM changes ORDER BY seq` directly from a SQLite 3 file.
 func ReadChangesTable(dbPath string, fn func(data []byte) error) error {
-	m, err := openMmap(dbPath)
+	f, err := os.Open(dbPath)
 	if err != nil {
 		return err
 	}
-	defer m.Close()
-	f := m.f
-	mem := m.data
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	var mem []byte
+	sz := fi.Size()
+	if sz >= 100 && sz <= 16<<20 {
+		changesReadMu.Lock()
+		buf := changesReadBuf
+		changesReadBuf = nil
+		changesReadMu.Unlock()
+		if cap(buf) < int(sz) {
+			buf = make([]byte, int(sz))
+		} else {
+			buf = buf[:int(sz)]
+		}
+		if _, err := io.ReadFull(f, buf); err != nil {
+			return err
+		}
+		mem = buf
+		defer func() {
+			if cap(buf) <= 8<<20 {
+				changesReadMu.Lock()
+				if cap(changesReadBuf) < cap(buf) {
+					changesReadBuf = buf[:0]
+				}
+				changesReadMu.Unlock()
+			}
+		}()
+	}
 	var hdr [100]byte
 	if mem != nil {
-		if len(mem) < 100 {
-			return errors.New("short sqlite3")
-		}
 		copy(hdr[:], mem[:100])
 	} else if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return err

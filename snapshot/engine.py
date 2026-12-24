@@ -3,6 +3,7 @@
 import atexit
 import contextlib
 import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -16,6 +17,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import weakref
 from array import array
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
@@ -382,9 +384,10 @@ _GEN_DIR_PREFIX = ".idxgen."
 _GEN_PTR_TMP_PREFIX = ".index.gen.tmp."
 _MIRROR_TMP_PREFIX = ".mirror."
 _MIRROR_STATE_FILE = ".mirror.active"
+_UPGRADE_LOCK_FILE = ".upgrade.lock"
 _INFO_TMP_PREFIX = ".info.json.tmp."
 _upgrade_locks_guard = threading.Lock()
-_upgrade_locks = {}
+_upgrade_locks = weakref.WeakValueDictionary()
 
 # Distinct generation states so transient I/O/permission errors never masquerade as missing/corrupt.
 _GEN_MISSING = "missing"
@@ -623,7 +626,7 @@ def _top_level_consistency(path, check_gens=False):
                 )
                 if idx_shared != dlt_shared:
                     return "mixed", None
-            elif idx_shared and has_dlt_db and g_dlt is None:
+            elif idx_shared and (g_dlt is not None) != has_dlt_db:
                 return "mixed", None
     return kind, None
 
@@ -929,8 +932,11 @@ def _sync_top_level_links(path, gen_dir, has_delta):
 
     pid = os.getpid()
     tid = threading.get_ident()
-    with contextlib.suppress(OSError):
+    try:
         _write_file_durable(marker, gen_dir.name.encode())
+    except OSError:
+        # Never mutate top-level files if we cannot record the in-flight mirror guard.
+        return False
 
     ok = True
     for fname in files:
@@ -965,12 +971,108 @@ def _sync_top_level_links(path, gen_dir, has_delta):
     return ok
 
 
+class _PathUpgradeLock:
+    """Re-entrant in-process RLock + kernel-enforced cross-process flock(2) on .upgrade.lock.
+
+    - Kernel automatically releases flock on process exit or SIGKILL (zero stale locks).
+    - Re-entrant within the same thread (upgrade_version_dir -> cleanup_upgrade_temps never deadlocks).
+    - Never unlinks .upgrade.lock so concurrent processes always lock the same inode.
+    - Preserves directory atime/mtime if creating .upgrade.lock for the first time.
+    """
+
+    def __init__(self, path):
+        self._path = path
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fd = None
+
+    def acquire(self, blocking=True):
+        if not self._rlock.acquire(blocking=blocking):
+            return False
+        if self._depth > 0:
+            self._depth += 1
+            return True
+        fd = None
+        acquired = False
+        try:
+            lock_path = self._path / _UPGRADE_LOCK_FILE
+            orig_stat = None
+            with contextlib.suppress(OSError):
+                if not lock_path.exists():
+                    orig_stat = self._path.stat()
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+            flock_flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for _ in range(4):
+                fd = os.open(lock_path, open_flags, 0o600)
+                fcntl.flock(fd, flock_flags)
+                st_fd = os.fstat(fd)
+                try:
+                    st_path = os.stat(lock_path)
+                except FileNotFoundError:
+                    os.close(fd)
+                    fd = None
+                    continue
+                if st_fd.st_dev == st_path.st_dev and st_fd.st_ino == st_path.st_ino:
+                    break
+                os.close(fd)
+                fd = None
+            else:
+                raise OSError(
+                    errno.EAGAIN,
+                    "lock file replaced concurrently",
+                    os.fspath(lock_path),
+                )
+            if orig_stat is not None:
+                with contextlib.suppress(OSError):
+                    os.utime(
+                        self._path,
+                        ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns),
+                    )
+            self._fd = fd
+            self._depth = 1
+            acquired = True
+            return True
+        except OSError:
+            if not blocking:
+                return False
+            raise
+        finally:
+            if not acquired:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                self._rlock.release()
+
+    def release(self):
+        self._depth -= 1
+        if self._depth == 0 and self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self._rlock.release()
+
+    def __enter__(self):
+        if not self.acquire(blocking=True):
+            raise OSError(
+                errno.EAGAIN,
+                "failed to acquire upgrade lock",
+                os.fspath(self._path / _UPGRADE_LOCK_FILE),
+            )
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
 def _get_upgrade_lock(path):
-    key = os.fspath(path.resolve())
+    resolved = path.resolve()
+    key = os.fspath(resolved)
     with _upgrade_locks_guard:
         lk = _upgrade_locks.get(key)
         if lk is None:
-            lk = threading.RLock()
+            lk = _PathUpgradeLock(resolved)
             _upgrade_locks[key] = lk
         return lk
 
@@ -979,9 +1081,11 @@ def cleanup_upgrade_temps(path, keep_gen=None):
     """Remove leftover crash-interrupted temp files and unreferenced generation directories.
 
     Safety invariants:
-    - Never runs concurrently with an in-process upgrade of the same path.
+    - Holds a non-blocking cross-process flock + in-process RLock so cleanup never races
+      with any concurrent in-process or cross-process upgrade/mirror/sync on the same path.
     - On transient/permission errors reading index.gen or verifying its generation
       (EIO, EACCES, EMFILE, ...), preserves index.gen and ALL .idxgen.* directories.
+    - Re-checks index.gen immediately before deleting any .idxgen.* directory as defense-in-depth.
     - Never unlinks a corrupt/dangling index.gen unless top-level files are confirmed
       consistent (never mixed/partially mirrored).
     - Never removes temp/generation entries belonging to another live process PID.
@@ -990,14 +1094,14 @@ def cleanup_upgrade_temps(path, keep_gen=None):
     if not path.is_dir():
         return 0
 
+    orig_stat = None
+    with contextlib.suppress(OSError):
+        orig_stat = path.stat()
+
     lk = _get_upgrade_lock(path)
     if not lk.acquire(blocking=False):
         return 0
     try:
-        orig_stat = None
-        with contextlib.suppress(OSError):
-            orig_stat = path.stat()
-
         state, gen_name, has_delta, _ = _inspect_index_gen(path)
         if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
             # Transient read/permission failure: preserve pointer and all generations.
@@ -1031,7 +1135,7 @@ def cleanup_upgrade_temps(path, keep_gen=None):
         my_pid = os.getpid()
         for entry in entries:
             name = entry.name
-            if name == _MIRROR_STATE_FILE:
+            if name in (_MIRROR_STATE_FILE, _UPGRADE_LOCK_FILE):
                 continue
             is_temp = (
                 name.startswith(_UPGRADE_TMP_PREFIX)
@@ -1050,6 +1154,15 @@ def cleanup_upgrade_temps(path, keep_gen=None):
             pid = _parse_pid_from_temp_name(name)
             if pid is not None and pid != my_pid and _pid_is_alive(pid):
                 continue
+            if is_stale_gen:
+                # Defense-in-depth: re-verify index.gen immediately before pruning any generation dir.
+                re_state, re_gen, _, _ = _inspect_index_gen(path)
+                if re_state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE) or re_gen == name:
+                    continue
+                if re_state == _GEN_MISSING:
+                    st_m2, merr2 = _stat_strict(path / _MIRROR_STATE_FILE)
+                    if merr2 is not None or st_m2 is not None:
+                        continue
             try:
                 if entry.is_dir():
                     shutil.rmtree(entry, ignore_errors=True)
@@ -1084,10 +1197,10 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
     """Atomically and idempotently upgrade a legacy version dir from its local file.json.
 
     Uses generation-directory staging (.idxgen.*) + generation-scoped info.json + single
-    POSIX-atomic os.replace() on index.gen so both the index set and its metadata switch
-    in one indivisible step:
+    POSIX-atomic os.replace() on index.gen under cross-process flock + in-process RLock
+    so both the index set and its metadata switch in one indivisible step:
     - Never touches Figma API.
-    - Deduplicates concurrent upgrades of the same directory via per-path RLock.
+    - Deduplicates concurrent in-process and cross-process upgrades via _PathUpgradeLock.
     - Never mutates existing legacy index files before index.gen commits; any error
       (ENOSPC, EIO, permission error, SIGKILL) leaves the legacy cache immediately
       readable without requiring a retry.
@@ -1102,17 +1215,23 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
         return {"upgraded": False, "reason": "os_error", "error": str(err)}
     if state == _GEN_VALID:
         if os.access(path, os.W_OK):
-            with _get_upgrade_lock(path):
-                orig_stat = None
-                with contextlib.suppress(OSError):
-                    orig_stat = path.stat()
-                _sync_top_level_links(path, path / gen_name, has_delta)
-                _sync_top_level_info(path, path / gen_name, has_delta)
-                if orig_stat is not None:
-                    with contextlib.suppress(OSError):
-                        os.utime(
-                            path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns)
-                        )
+            orig_stat = None
+            with contextlib.suppress(OSError):
+                orig_stat = path.stat()
+            try:
+                with _get_upgrade_lock(path):
+                    cur_state, cur_gen, cur_delta, _ = _inspect_index_gen(path)
+                    if cur_state == _GEN_VALID:
+                        _sync_top_level_links(path, path / cur_gen, cur_delta)
+                        _sync_top_level_info(path, path / cur_gen, cur_delta)
+                        cleanup_upgrade_temps(path, keep_gen=cur_gen)
+                    if orig_stat is not None:
+                        with contextlib.suppress(OSError):
+                            os.utime(
+                                path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns)
+                            )
+            except OSError:
+                pass
         return {"upgraded": False, "alreadyCurrent": True}
     try:
         if has_current_idx(path):
@@ -1130,20 +1249,29 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
     if not os.access(path, os.W_OK):
         return {"upgraded": False, "reason": "readonly"}
 
+    orig_pre_lock_stat = None
+    with contextlib.suppress(OSError):
+        orig_pre_lock_stat = path.stat()
+
     lk = _get_upgrade_lock(path)
-    with lk:
+    try:
+        lk.acquire(blocking=True)
+    except OSError as exc:
+        return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+    try:
         state, gen_name, has_delta, err = _inspect_index_gen(path)
         if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
             return {"upgraded": False, "reason": "os_error", "error": str(err)}
         if state == _GEN_VALID:
-            orig_stat = None
-            with contextlib.suppress(OSError):
-                orig_stat = path.stat()
             _sync_top_level_links(path, path / gen_name, has_delta)
             _sync_top_level_info(path, path / gen_name, has_delta)
-            if orig_stat is not None:
+            cleanup_upgrade_temps(path, keep_gen=gen_name)
+            if orig_pre_lock_stat is not None:
                 with contextlib.suppress(OSError):
-                    os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+                    os.utime(
+                        path,
+                        ns=(orig_pre_lock_stat.st_atime_ns, orig_pre_lock_stat.st_mtime_ns),
+                    )
             return {"upgraded": False, "alreadyCurrent": True}
         try:
             if has_current_idx(path):
@@ -1159,7 +1287,7 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
         if not raw.is_file() or not (cur_idx_dir / "index.db").is_file():
             return {"upgraded": False, "reason": "missing_source"}
         try:
-            orig_dir_stat = path.stat()
+            orig_dir_stat = orig_pre_lock_stat or path.stat()
             raw_size = raw.stat().st_size
             free_bytes = shutil.disk_usage(path).free
         except OSError as exc:
@@ -1330,6 +1458,8 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
                 tmp_ptr.unlink(missing_ok=True)
             if not committed and gen_dir.exists():
                 shutil.rmtree(gen_dir, ignore_errors=True)
+    finally:
+        lk.release()
 
 
 def build_index(tmp, version):

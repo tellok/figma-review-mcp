@@ -1047,11 +1047,20 @@ func resolveIndexDir(dir string) (string, string, bool, error) {
 		if err := checkMirrorAbsent(dir); err != nil {
 			return "", "", false, err
 		}
-		_, dltErr := os.Stat(filepath.Join(dir, "delta.idx"))
-		if dltErr != nil && !errors.Is(dltErr, os.ErrNotExist) {
-			return "", "", false, dltErr
+		_, dltDBErr := os.Stat(filepath.Join(dir, "delta.db"))
+		if dltDBErr != nil && !errors.Is(dltDBErr, os.ErrNotExist) {
+			return "", "", false, dltDBErr
 		}
-		return dir, "", dltErr == nil, nil
+		hasDltDB := dltDBErr == nil
+		_, dltIdxErr := os.Stat(filepath.Join(dir, "delta.idx"))
+		if dltIdxErr != nil && !errors.Is(dltIdxErr, os.ErrNotExist) {
+			return "", "", false, dltIdxErr
+		}
+		hasDltIdx := dltIdxErr == nil
+		if hasDltDB != hasDltIdx {
+			return "", "", false, errors.New("mixed top-level delta index state")
+		}
+		return dir, "", hasDltIdx, nil
 	}
 }
 

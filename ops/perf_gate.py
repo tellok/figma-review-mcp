@@ -1413,7 +1413,8 @@ def main():
     ab_ref_resolved = None
     schedule_info = None
     n_rounds = max(1, args.iterations)
-    slow_rounds = min(3, n_rounds)
+    slow_rounds = min(4, n_rounds) if n_rounds >= 4 else min(2, n_rounds)
+    legacy_rounds = min(2, n_rounds)
 
     with tempfile.TemporaryDirectory() as work_tmp:
         work_path = Path(work_tmp)
@@ -1465,7 +1466,7 @@ def main():
                 order_seq = []
                 for r in range(n_rounds):
                     inc_slow = r < slow_rounds
-                    inc_leg = r == 0
+                    inc_leg = r < legacy_rounds
                     if r % 2 == 0:
                         base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
                         cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
@@ -1497,15 +1498,30 @@ def main():
                             if diag["abOnlyFailures"]
                             else f"high jitter ({','.join(diag['highJitter'][:3])})"
                         )
+                        triggered = set(diag["abOnlyFailures"]) | set(diag["highJitter"])
+                        retest_slow = bool(
+                            triggered & {"format_indented_index", "format_reordered_index"}
+                        )
+                        retest_leg = bool(
+                            triggered & {"legacy_cache_upgrade", "post_upgrade_delta_index"}
+                        )
                         for extra in range(max_retest):
                             r_idx = n_rounds + extra
                             if r_idx % 2 == 0:
-                                base_worker.run_round(r_idx, include_slow=False, include_legacy=False)
-                                cand_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                base_worker.run_round(
+                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                                )
+                                cand_worker.run_round(
+                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                                )
                                 order_seq.append("AB")
                             else:
-                                cand_worker.run_round(r_idx, include_slow=False, include_legacy=False)
-                                base_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                cand_worker.run_round(
+                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                                )
+                                base_worker.run_round(
+                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                                )
                                 order_seq.append("BA")
                             retest_rounds += 1
 
@@ -1521,7 +1537,7 @@ def main():
                 cand_worker.warmup()
                 for r in range(n_rounds):
                     cand_worker.run_round(
-                        r, include_slow=(r < slow_rounds), include_legacy=(r == 0)
+                        r, include_slow=(r < slow_rounds), include_legacy=(r < legacy_rounds)
                     )
                 result = cand_worker.finish()
         except Exception:
