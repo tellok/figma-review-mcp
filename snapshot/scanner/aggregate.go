@@ -15,16 +15,16 @@ import (
 )
 
 type parsedChangeMeta struct {
-	id         string
-	change     string
+	id         []byte
+	change     []byte
 	afterSide  bool
-	nodeName   string
-	nodeType   string
-	beforePath [][2]string
-	afterPath  [][2]string
+	nodeName   []byte
+	nodeType   []byte
+	beforePath [][2][]byte
+	afterPath  [][2][]byte
 }
 
-func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]string) (bool, error) {
+func parseSummaryInto(p *pyParser, outName, outType *[]byte, outPath *[][2][]byte) (bool, error) {
 	p.skipWS()
 	if p.pos < len(p.b) && p.b[p.pos] == 'n' {
 		p.pos += 4
@@ -50,7 +50,7 @@ func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]strin
 		switch string(kb) {
 		case "name":
 			if outName != nil {
-				s, err := p.parseStr()
+				s, err := p.parseStrBytes()
 				if err != nil {
 					return false, err
 				}
@@ -60,7 +60,7 @@ func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]strin
 			}
 		case "type":
 			if outType != nil {
-				s, err := p.parseStr()
+				s, err := p.parseStrBytes()
 				if err != nil {
 					return false, err
 				}
@@ -85,20 +85,20 @@ func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]strin
 				}
 				p.pos++
 				p.skipWS()
-				pid, err := p.parseStr()
+				pid, err := p.parseStrBytes()
 				if err != nil {
 					return false, err
 				}
 				p.skipWS()
 				p.pos++ // ','
 				p.skipWS()
-				pname, err := p.parseStr()
+				pname, err := p.parseStrBytes()
 				if err != nil {
 					return false, err
 				}
 				p.skipWS()
 				p.pos++ // ']'
-				*outPath = append(*outPath, [2]string{pid, pname})
+				*outPath = append(*outPath, [2][]byte{pid, pname})
 				p.skipWS()
 				if p.b[p.pos] == ',' {
 					p.pos++
@@ -117,11 +117,11 @@ func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]strin
 }
 
 func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) error {
-	m.id = ""
-	m.change = ""
+	m.id = nil
+	m.change = nil
 	m.afterSide = false
-	m.nodeName = ""
-	m.nodeType = ""
+	m.nodeName = nil
+	m.nodeType = nil
 	m.beforePath = m.beforePath[:0]
 	m.afterPath = m.afterPath[:0]
 	p := pyParser{b: raw}
@@ -130,7 +130,7 @@ func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) err
 		return errors.New("expected {")
 	}
 	p.pos++
-	var bName, bType, aName, aType string
+	var bName, bType, aName, aType []byte
 	var hasAfter bool
 	for {
 		p.skipWS()
@@ -163,13 +163,13 @@ func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) err
 				}
 			}
 		case "change":
-			s, err := p.parseStr()
+			s, err := p.parseStrBytes()
 			if err != nil {
 				return err
 			}
 			m.change = s
 		case "id":
-			s, err := p.parseStr()
+			s, err := p.parseStrBytes()
 			if err != nil {
 				return err
 			}
@@ -479,11 +479,6 @@ type groupKey struct {
 	name string
 }
 
-type groupStat struct {
-	count int
-	first int
-}
-
 type groupEntry struct {
 	k     groupKey
 	count int
@@ -505,14 +500,77 @@ func (hw *hashingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type groupCounter struct {
+	entries []groupEntry
+	byID    map[string]int
+	extra   map[groupKey]int
+	nullIdx int // -1 if not yet seen
+}
+
+func newGroupCounter() *groupCounter {
+	return &groupCounter{
+		byID:    make(map[string]int, 64),
+		nullIdx: -1,
+	}
+}
+
+func (g *groupCounter) addNull() {
+	if g.nullIdx >= 0 {
+		g.entries[g.nullIdx].count++
+		return
+	}
+	g.nullIdx = len(g.entries)
+	g.entries = append(g.entries, groupEntry{
+		k:     groupKey{has: false},
+		count: 1,
+		first: g.nullIdx,
+	})
+}
+
+func (g *groupCounter) add(idBytes, nameBytes []byte) {
+	if idx, ok := g.byID[string(idBytes)]; ok {
+		e := &g.entries[idx]
+		// Fast path: raw nameBytes matches existing truncated name (ASCII <= 100 bytes covers >99.9%).
+		if len(nameBytes) <= 100 && len(e.k.name) == len(nameBytes) && string(nameBytes) == e.k.name {
+			e.count++
+			return
+		}
+		tname := truncateRunes(string(nameBytes), 100)
+		if e.k.name == tname {
+			e.count++
+			return
+		}
+		k := groupKey{has: true, id: e.k.id, name: tname}
+		if g.extra == nil {
+			g.extra = make(map[groupKey]int)
+		}
+		if eidx, ok := g.extra[k]; ok {
+			g.entries[eidx].count++
+			return
+		}
+		eidx := len(g.entries)
+		g.extra[k] = eidx
+		g.entries = append(g.entries, groupEntry{k: k, count: 1, first: eidx})
+		return
+	}
+	idStr := string(idBytes)
+	nameStr := truncateRunes(string(nameBytes), 100)
+	idx := len(g.entries)
+	g.byID[idStr] = idx
+	g.entries = append(g.entries, groupEntry{
+		k:     groupKey{has: true, id: idStr, name: nameStr},
+		count: 1,
+		first: idx,
+	})
+}
+
 // topGroups mirrors Python collections.Counter.most_common(30):
 // descending count, with ties broken by first-seen insertion order.
-func topGroups(m map[groupKey]groupStat) map[string]any {
-	list := make([]groupEntry, 0, len(m))
+func (g *groupCounter) topGroups() map[string]any {
+	list := g.entries
 	total := 0
-	for k, st := range m {
-		list = append(list, groupEntry{k: k, count: st.count, first: st.first})
-		total += st.count
+	for i := range list {
+		total += list[i].count
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].count != list[j].count {
@@ -557,6 +615,12 @@ var aggGzipPool = sync.Pool{
 	},
 }
 
+var aggBufPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 64<<10)
+	},
+}
+
 func execAggregate(p aggParams) (map[string]any, error) {
 	va, vb, _, err := OpenVersionPairCached(p.DirA, p.DirB)
 	if err != nil {
@@ -564,16 +628,17 @@ func execAggregate(p aggParams) (map[string]any, error) {
 	}
 	trees := [2]*VersionView{va, vb}
 	kindCache := [2]map[string]string{make(map[string]string, 1024), make(map[string]string, 1024)}
-	getKind := func(side int, nid string) string {
-		if k, ok := kindCache[side][nid]; ok {
+	getKind := func(side int, nid []byte) string {
+		if k, ok := kindCache[side][string(nid)]; ok {
 			return k
 		}
 		var k string
-		if n, ok := trees[side].ByID(nid); ok {
+		idStr := string(nid)
+		if n, ok := trees[side].ByID(idStr); ok {
 			k = n.Kind
 		}
 		if len(kindCache[side]) < 16384 {
-			kindCache[side][nid] = k
+			kindCache[side][idStr] = k
 		}
 		return k
 	}
@@ -591,13 +656,18 @@ func execAggregate(p aggParams) (map[string]any, error) {
 		gz.Reset(io.Discard)
 		aggGzipPool.Put(gz)
 	}()
+	gzBuf := aggBufPool.Get().(*bufio.Writer)
+	gzBuf.Reset(gz)
+	defer func() {
+		gzBuf.Reset(io.Discard)
+		aggBufPool.Put(gzBuf)
+	}()
 
-	frames := make(map[groupKey]groupStat)
-	components := make(map[groupKey]groupStat)
-	kinds := make(map[string]int)
-	types := make(map[string]int)
+	frames := newGroupCounter()
+	components := newGroupCounter()
+	kindPtrs := make(map[string]*int, 4)
+	typePtrs := make(map[string]*int, 16)
 	totalRows := 0
-	nl := []byte{'\n'}
 	var meta parsedChangeMeta
 
 	err = ReadChangesTable(p.DB, func(raw []byte) error {
@@ -610,51 +680,71 @@ func execAggregate(p aggParams) (map[string]any, error) {
 			side = 1
 			path = meta.afterPath
 		}
-		kinds[meta.change]++
-		types[meta.nodeType]++
+		if cp, ok := kindPtrs[string(meta.change)]; ok {
+			*cp++
+		} else {
+			v := 1
+			kindPtrs[string(meta.change)] = &v
+		}
+		if cp, ok := typePtrs[string(meta.nodeType)]; ok {
+			*cp++
+		} else {
+			v := 1
+			typePtrs[string(meta.nodeType)] = &v
+		}
 		totalRows++
 
-		var frame, comp groupKey
-		if meta.nodeType == "FRAME" {
-			frame = groupKey{has: true, id: meta.id, name: truncateRunes(meta.nodeName, 100)}
+		var frameID, frameName, compID, compName []byte
+		hasFrame := false
+		hasComp := false
+		switch string(meta.nodeType) {
+		case "FRAME":
+			hasFrame = true
+			frameID = meta.id
+			frameName = meta.nodeName
+		case "COMPONENT", "COMPONENT_SET", "INSTANCE":
+			hasComp = true
+			compID = meta.id
+			compName = meta.nodeName
 		}
-		if meta.nodeType == "COMPONENT" || meta.nodeType == "COMPONENT_SET" || meta.nodeType == "INSTANCE" {
-			comp = groupKey{has: true, id: meta.id, name: truncateRunes(meta.nodeName, 100)}
-		}
-		if !frame.has || !comp.has {
+		if !hasFrame || !hasComp {
 			for i := len(path) - 1; i >= 0; i-- {
 				pt := path[i]
 				pk := getKind(side, pt[0])
-				if !frame.has && pk == "FRAME" {
-					frame = groupKey{has: true, id: pt[0], name: truncateRunes(pt[1], 100)}
+				if !hasFrame && pk == "FRAME" {
+					hasFrame = true
+					frameID = pt[0]
+					frameName = pt[1]
 				}
-				if !comp.has && (pk == "COMPONENT" || pk == "COMPONENT_SET" || pk == "INSTANCE") {
-					comp = groupKey{has: true, id: pt[0], name: truncateRunes(pt[1], 100)}
+				if !hasComp && (pk == "COMPONENT" || pk == "COMPONENT_SET" || pk == "INSTANCE") {
+					hasComp = true
+					compID = pt[0]
+					compName = pt[1]
 				}
-				if frame.has && comp.has {
+				if hasFrame && hasComp {
 					break
 				}
 			}
 		}
-		if st, ok := frames[frame]; ok {
-			st.count++
-			frames[frame] = st
+		if hasFrame {
+			frames.add(frameID, frameName)
 		} else {
-			frames[frame] = groupStat{count: 1, first: len(frames)}
+			frames.addNull()
 		}
-		if st, ok := components[comp]; ok {
-			st.count++
-			components[comp] = st
+		if hasComp {
+			components.add(compID, compName)
 		} else {
-			components[comp] = groupStat{count: 1, first: len(components)}
+			components.addNull()
 		}
-		if _, err := gz.Write(raw); err != nil {
+		if _, err := gzBuf.Write(raw); err != nil {
 			return err
 		}
-		_, err := gz.Write(nl)
-		return err
+		return gzBuf.WriteByte('\n')
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := gzBuf.Flush(); err != nil {
 		return nil, err
 	}
 	if err := gz.Close(); err != nil {
@@ -666,12 +756,20 @@ func execAggregate(p aggParams) (map[string]any, error) {
 	if totalRows != p.Expected {
 		return nil, errors.New("row count mismatch")
 	}
+	kinds := make(map[string]int, len(kindPtrs))
+	for k, v := range kindPtrs {
+		kinds[k] = *v
+	}
+	types := make(map[string]int, len(typePtrs))
+	for k, v := range typePtrs {
+		types[k] = *v
+	}
 	return map[string]any{
 		"rows":        p.Expected,
 		"byChange":    kinds,
 		"byNodeType":  types,
-		"byFrame":     topGroups(frames),
-		"byComponent": topGroups(components),
+		"byFrame":     frames.topGroups(),
+		"byComponent": components.topGroups(),
 		"sha256":      hex.EncodeToString(hw.h.Sum(nil)),
 		"bytes":       hw.n,
 	}, nil
