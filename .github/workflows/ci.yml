@@ -68,31 +68,40 @@ jobs:
           npm ci && npm run build
           (cd snapshot/scanner && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/figscan .)
 
-      - name: Resolve same-runner A/B base commit
+      - name: Resolve same-runner ABBA base commit & cadence
         id: base
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -n "$PR_BASE" ] && git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
             BASE_REF="$PR_BASE"
           elif git cat-file -e "HEAD~1^{commit}" 2>/dev/null && git ls-tree --name-only HEAD~1 snapshot/scanner/main.go | grep -q main.go; then
             BASE_REF="$(git rev-parse HEAD~1)"
           else
-            BASE_REF="4cb8ce1c6656dc6882291a61e60a698c67e8b7ce"
+            BASE_REF="e74ae4ce474a7f609718140ae0d17ab8968992ce"
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ROUNDS=4
+          else
+            ROUNDS=6
           fi
           echo "ref=$BASE_REF" >> "$GITHUB_OUTPUT"
-          echo "Selected A/B base commit: $BASE_REF"
+          echo "rounds=$ROUNDS" >> "$GITHUB_OUTPUT"
+          echo "Selected ABBA base commit: $BASE_REF (rounds=$ROUNDS)"
 
-      - name: Run same-runner A/B performance gate (54,611 nodes / 32 MiB)
+      - name: Run same-runner ABBA interleaved performance gate (54,611 nodes / 32 MiB)
         env:
           FIGSCAN: /tmp/figscan
           BASE_REF: ${{ steps.base.outputs.ref }}
+          ROUNDS: ${{ steps.base.outputs.rounds }}
         run: |
           set -o pipefail
           mkdir -p perf-artifacts
           python3 ops/perf_gate.py \
             --scale standard \
-            --iterations 5 \
+            --iterations "$ROUNDS" \
+            --max-retest-rounds 2 \
             --ab-base "$BASE_REF" \
             --json-out perf-artifacts/perf-report.json \
             --csv-out perf-artifacts/perf-report.csv \

@@ -10,7 +10,6 @@ import (
 	"hash"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 )
 
@@ -203,26 +202,9 @@ type filterParams struct {
 func execFilter(p filterParams) (map[string]any, int, error) {
 	var cov []uint32
 	if p.DirA != "" && p.DirB != "" {
-		va, err := OpenVersionViewCached(p.DirA)
+		va, vb, _, err := OpenVersionPairCached(p.DirA, p.DirB)
 		if err != nil {
 			return nil, 1, err
-		}
-		var vb *VersionView
-		if sameFile(filepath.Join(p.DirA, "index.idx"), filepath.Join(p.DirB, "index.idx")) {
-			var db *DeltaIndex
-			dp := filepath.Join(p.DirB, "delta.idx")
-			if _, err := os.Stat(dp); err == nil {
-				db, err = globalCache.GetDelta(dp)
-				if err != nil {
-					return nil, 1, err
-				}
-			}
-			vb = &VersionView{Base: va.Base, Delta: db}
-		} else {
-			vb, err = OpenVersionViewCached(p.DirB)
-			if err != nil {
-				return nil, 1, err
-			}
 		}
 		for _, id := range p.IDs {
 			_, oka := va.ByID(id)
@@ -428,26 +410,9 @@ type aggParams struct {
 }
 
 func execAggregate(p aggParams) (map[string]any, error) {
-	va, err := OpenVersionViewCached(p.DirA)
+	va, vb, _, err := OpenVersionPairCached(p.DirA, p.DirB)
 	if err != nil {
 		return nil, err
-	}
-	var vb *VersionView
-	if sameFile(filepath.Join(p.DirA, "index.idx"), filepath.Join(p.DirB, "index.idx")) {
-		var db *DeltaIndex
-		dp := filepath.Join(p.DirB, "delta.idx")
-		if _, err := os.Stat(dp); err == nil {
-			db, err = globalCache.GetDelta(dp)
-			if err != nil {
-				return nil, err
-			}
-		}
-		vb = &VersionView{Base: va.Base, Delta: db}
-	} else {
-		vb, err = OpenVersionViewCached(p.DirB)
-		if err != nil {
-			return nil, err
-		}
 	}
 	trees := [2]*VersionView{va, vb}
 	kindCache := [2]map[string]string{make(map[string]string, 1024), make(map[string]string, 1024)}

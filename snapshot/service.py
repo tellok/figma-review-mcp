@@ -23,6 +23,7 @@ from engine import (
     RESERVE,
     _auto_migrate_enabled,
     _db_has_main_spans,
+    active_index_dir,
     attributes,
     brief,
     cleanup_upgrade_temps,
@@ -30,6 +31,7 @@ from engine import (
     connect,
     digest,
     encode,
+    is_delta_dir,
     lookup_pos_meta,
     needs_upgrade,
     snapshot,
@@ -303,7 +305,7 @@ def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
                     mtime = entry.stat().st_mtime_ns
                 except OSError:
                     continue
-                is_delta = (entry / "delta.db").exists()
+                is_delta = is_delta_dir(entry)
                 candidates.append((is_delta, -mtime, entry))
     if not candidates:
         return 0
@@ -389,7 +391,7 @@ def active_pages(identity, versions, ids):
     with lock:
         for v in reversed(versions):
             path = root / v
-            if not ids or not (path / "index.db").exists():
+            if not ids or not (active_index_dir(path) / "index.db").exists():
                 continue
             with contextlib.closing(connect(path)) as db:
                 spans_mode = _db_has_main_spans(db)

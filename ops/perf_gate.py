@@ -345,6 +345,93 @@ console.log(JSON.stringify({ rpc100Ms, concMs, okCount, failCount, totalBatched:
         service_mod.ROOT = orig_root
 
 
+_PERF_SENTINEL = "@@PERFJSON@@"
+
+
+def _combined_cpu_ns(engine_mod):
+    """Combined CPU time (ns) of Python worker + persistent Go figscan child."""
+    total = time.process_time_ns()
+    fs = getattr(engine_mod, "_figscan", None)
+    proc = getattr(fs, "_proc", None) if fs is not None else None
+    if proc is not None and proc.poll() is None:
+        try:
+            # Linux per-process CPU clock ID: (~pid << 3) | CPUCLOCK_SCHED (2)
+            total += time.clock_gettime_ns((~proc.pid << 3) | 2)
+        except (OSError, AttributeError, ValueError):
+            pass
+    return total
+
+
+def _read_cgroup_limits():
+    """Inspect real kernel-enforced cgroup v2 (or v1) CPU and memory limits."""
+    info = {
+        "version": "unknown",
+        "memoryMaxMiB": None,
+        "memorySwapMaxMiB": None,
+        "memoryPeakMiB": None,
+        "cpuMaxCores": None,
+        "effectiveMemoryLimit": False,
+        "effectiveCpuLimit": False,
+    }
+    cg2 = Path("/sys/fs/cgroup")
+    if (cg2 / "memory.max").is_file():
+        info["version"] = "v2"
+        try:
+            raw = (cg2 / "memory.max").read_text().strip()
+            if raw != "max" and raw.isdigit():
+                val = int(raw)
+                info["memoryMaxMiB"] = round(val / (1024 * 1024), 2)
+                info["effectiveMemoryLimit"] = val < (1 << 50)
+        except OSError:
+            pass
+        try:
+            raw = (cg2 / "memory.swap.max").read_text().strip()
+            if raw != "max" and raw.isdigit():
+                info["memorySwapMaxMiB"] = round(int(raw) / (1024 * 1024), 2)
+        except OSError:
+            pass
+        for fname in ("memory.peak", "memory.current"):
+            p = cg2 / fname
+            if p.is_file():
+                try:
+                    raw = p.read_text().strip()
+                    if raw.isdigit():
+                        info["memoryPeakMiB"] = round(int(raw) / (1024 * 1024), 2)
+                        break
+                except OSError:
+                    pass
+        if (cg2 / "cpu.max").is_file():
+            try:
+                parts = (cg2 / "cpu.max").read_text().strip().split()
+                if len(parts) == 2 and parts[0] != "max" and parts[1].isdigit():
+                    quota, period = int(parts[0]), int(parts[1])
+                    if period > 0:
+                        info["cpuMaxCores"] = round(quota / period, 2)
+                        info["effectiveCpuLimit"] = True
+            except OSError:
+                pass
+        return info
+
+    # Fallback: cgroup v1 paths
+    mem_lim = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if mem_lim.is_file():
+        info["version"] = "v1"
+        try:
+            val = int(mem_lim.read_text().strip())
+            if val < (1 << 50):
+                info["memoryMaxMiB"] = round(val / (1024 * 1024), 2)
+                info["effectiveMemoryLimit"] = True
+        except (OSError, ValueError):
+            pass
+    mem_peak = Path("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")
+    if mem_peak.is_file():
+        try:
+            info["memoryPeakMiB"] = round(int(mem_peak.read_text().strip()) / (1024 * 1024), 2)
+        except (OSError, ValueError):
+            pass
+    return info
+
+
 def _stats(vals):
     if not vals:
         return {"median": 0.0, "min": 0.0, "max": 0.0, "p95": 0.0, "iqr": 0.0}
@@ -366,55 +453,102 @@ def _stats(vals):
     }
 
 
-def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline=False):
-    sdir = Path(snapshot_dir) if snapshot_dir else SNAPSHOT_DIR
-    if str(sdir) not in sys.path:
-        sys.path.insert(0, str(sdir))
+METRIC_NAMES = (
+    "full_index",
+    "sparse_delta_index",
+    "structural_delta_index",
+    "compare_sparse_shared",
+    "compare_structural_shared",
+    "compare_sparse_to_structural",
+    "compare_full_large_diff",
+    "scoped_filter_from_pair",
+    "aggregate_report_gz",
+    "warm_rpc_100x_encoded",
+    "node_rpc_100x",
+    "node_concurrent_pagination_12",
+    "format_spaced_index",
+    "format_indented_index",
+    "format_reordered_index",
+    "legacy_cache_upgrade",
+    "post_upgrade_delta_index",
+    "incremental_pipeline_ms",
+    "cold_large_to_export_ms",
+    "existing_base_small_edit_ms",
+)
 
-    import aggregate
-    import engine
-    import service
+# Metrics whose CPU executes largely inside an external Node subprocess (not Python/figscan).
+EXTERNAL_CPU_METRICS = {"node_rpc_100x", "node_concurrent_pagination_12"}
 
-    metric_names = (
-        "full_index",
-        "sparse_delta_index",
-        "structural_delta_index",
-        "compare_sparse_shared",
-        "compare_structural_shared",
-        "compare_sparse_to_structural",
-        "compare_full_large_diff",
-        "scoped_filter_from_pair",
-        "aggregate_report_gz",
-        "warm_rpc_100x_encoded",
-        "node_rpc_100x",
-        "node_concurrent_pagination_12",
-        "format_spaced_index",
-        "format_indented_index",
-        "format_reordered_index",
-        "legacy_cache_upgrade",
-        "post_upgrade_delta_index",
-        "incremental_pipeline_ms",
-        "cold_large_to_export_ms",
-        "existing_base_small_edit_ms",
-    )
-    samples = {k: [] for k in metric_names}
-    digests = {}
-    hardening = {}
-    disk = {}
-    verified_integrity = False
 
-    with tempfile.TemporaryDirectory() as td:
-        base_tmp = Path(td)
+class _BenchmarkSession:
+    """Persistent benchmark worker session supporting uniform warmup and interleaved rounds."""
 
-        for it in range(iterations):
-            run_dir = base_tmp / f"run_{it}"
-            run_dir.mkdir()
+    def __init__(self, raw_dir, scale_cfg, snapshot_dir=None, is_baseline=False):
+        sdir = Path(snapshot_dir) if snapshot_dir else SNAPSHOT_DIR
+        if str(sdir) not in sys.path:
+            sys.path.insert(0, str(sdir))
 
+        import aggregate
+        import engine
+        import service
+
+        self.aggregate = aggregate
+        self.engine = engine
+        self.service = service
+        self.raw_dir = Path(raw_dir)
+        self.scale_cfg = scale_cfg
+        self.is_baseline = is_baseline
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base_tmp = Path(self._tmp.name)
+
+        self.samples = {k: [] for k in METRIC_NAMES}
+        self.cpu_samples = {k: [] for k in METRIC_NAMES}
+        self.digests = {}
+        self.hardening = {}
+        self.disk = {}
+        self.verified_integrity = False
+        self.rounds_completed = 0
+
+    def warmup(self):
+        """Uniform warmup: spin up persistent figscan serve and warm OS page cache."""
+        wdir = self.base_tmp / "warmup"
+        shutil.rmtree(wdir, ignore_errors=True)
+        wdir.mkdir()
+        try:
+            d1 = wdir / "100"
+            d1.mkdir()
+            (d1 / "file.json").symlink_to(self.raw_dir / "v1.json")
+            info1 = self.engine.build_index(d1, "100")
+            (d1 / "info.json").write_bytes(self.engine.encode(info1))
+
+            d2 = wdir / "101"
+            d2.mkdir()
+            (d2 / "file.json").symlink_to(self.raw_dir / "v2.json")
+            info2 = self.engine.build_index(d2, "101")
+            (d2 / "info.json").write_bytes(self.engine.encode(info2))
+
+            self.engine.compare(d1, d2, wdir / "w12.db")
+        finally:
+            shutil.rmtree(wdir, ignore_errors=True)
+
+    def run_round(self, it, include_slow=False, include_legacy=False):
+        engine = self.engine
+        aggregate = self.aggregate
+        service = self.service
+        raw_dir = self.raw_dir
+        scale_cfg = self.scale_cfg
+
+        run_dir = self.base_tmp / f"run_{it}_{time.time_ns()}"
+        run_dir.mkdir()
+        try:
             def timed(metric, fn):
                 t0 = time.perf_counter()
+                c0 = _combined_cpu_ns(engine)
                 res = fn()
                 ms = (time.perf_counter() - t0) * 1000.0
-                samples[metric].append(ms)
+                cpu_ms = max(0.0, (_combined_cpu_ns(engine) - c0) / 1e6)
+                self.samples[metric].append(ms)
+                self.cpu_samples[metric].append(cpu_ms)
                 return res
 
             d1 = run_dir / "100"
@@ -451,8 +585,10 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
             d4.mkdir()
             (d4 / "file.json").symlink_to(raw_dir / "v4.json")
             t_d4_0 = time.perf_counter()
+            c_d4_0 = _combined_cpu_ns(engine)
             info4 = engine.build_index(d4, "103")
             t_d4_ms = (time.perf_counter() - t_d4_0) * 1000.0
+            c_d4_ms = max(0.0, (_combined_cpu_ns(engine) - c_d4_0) / 1e6)
             (d4 / "info.json").write_bytes(engine.encode(info4))
 
             db12 = run_dir / "c12.db"
@@ -480,10 +616,9 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
             if agg14["sha256"] != hashlib.sha256(gz14.read_bytes()).hexdigest():
                 raise AssertionError("aggregate gzip sha256 mismatch")
 
-            # Format sensitivity (spaced on every round; indented + reordered on first round to keep CI fast).
+            # Format sensitivity (spaced every round; indented + reordered on include_slow rounds).
             fmt_dir = run_dir / "fmt"
             fmt_dir.mkdir()
-            # Provide clean v1 base dir in fmt_dir so build_index uses d1 directly via symlinked files
             fb = fmt_dir / "100"
             fb.mkdir()
             (fb / "file.json").symlink_to(raw_dir / "v1.json")
@@ -497,7 +632,7 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
             (d_sp / "file.json").symlink_to(raw_dir / "v2_spaced.json")
             info_sp = timed("format_spaced_index", lambda: engine.build_index(d_sp, "101"))
 
-            if it == 0:
+            if include_slow:
                 d_ind = fmt_dir / "202"
                 d_ind.mkdir()
                 (d_ind / "file.json").symlink_to(raw_dir / "v2_indented.json")
@@ -508,49 +643,48 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                 (d_reo / "file.json").symlink_to(raw_dir / "v2_reordered.json")
                 info_reo = timed("format_reordered_index", lambda: engine.build_index(d_reo, "101"))
 
-                # Verify diff SHA-256 equivalence for format variants
-                db_sp = run_dir / "csp.db"
-                engine.compare(fb, d_sp, db_sp)
-                db_ind = run_dir / "cind.db"
-                engine.compare(fb, d_ind, db_ind)
-                db_reo = run_dir / "creo.db"
-                engine.compare(fb, d_reo, db_reo)
-                base_v12_sha = changes_digest(db12)
-                hardening["formatSensitivity"] = {
-                    "spacedMode": info_sp.get("indexMode"),
-                    "spacedReused": info_sp.get("reusedNodes", 0),
-                    "spacedShaMatch": changes_digest(db_sp) == base_v12_sha,
-                    "indentedMode": info_ind.get("indexMode"),
-                    "indentedReused": info_ind.get("reusedNodes", 0),
-                    "indentedShaMatch": changes_digest(db_ind) == base_v12_sha,
-                    "reorderedMode": info_reo.get("indexMode"),
-                    "reorderedReused": info_reo.get("reusedNodes", 0),
-                    "reorderedShaMatch": changes_digest(db_reo) == base_v12_sha,
-                }
-
-                # Legacy cache auto-upgrade test (first round only to keep CI fast).
-                if hasattr(engine, "upgrade_version_dir"):
-                    leg_root = run_dir / "legacy"
-                    leg_root.mkdir()
-                    lv1 = leg_root / "100"
-                    lv1.mkdir()
-                    (lv1 / "file.json").symlink_to(raw_dir / "v1.json")
-                    # Simulate legacy cache: v5 index.db without index.idx
-                    shutil.copy2(d1 / "index.db", lv1 / "index.db")
-                    (lv1 / "info.json").write_bytes(engine.encode({"version": "100"}))
-                    up_res = timed("legacy_cache_upgrade", lambda: engine.upgrade_version_dir(lv1))
-                    lv2 = leg_root / "101"
-                    lv2.mkdir()
-                    (lv2 / "file.json").symlink_to(raw_dir / "v2.json")
-                    info_post = timed("post_upgrade_delta_index", lambda: engine.build_index(lv2, "101"))
-                    db_leg = run_dir / "cleg.db"
-                    engine.compare(lv1, lv2, db_leg)
-                    hardening["legacyUpgrade"] = {
-                        "upgraded": bool(up_res.get("upgraded")),
-                        "postUpgradeMode": info_post.get("indexMode"),
-                        "postUpgradeReused": info_post.get("reusedNodes", 0),
-                        "postUpgradeShaMatch": changes_digest(db_leg) == base_v12_sha,
+                if "formatSensitivity" not in self.hardening:
+                    db_sp = run_dir / "csp.db"
+                    engine.compare(fb, d_sp, db_sp)
+                    db_ind = run_dir / "cind.db"
+                    engine.compare(fb, d_ind, db_ind)
+                    db_reo = run_dir / "creo.db"
+                    engine.compare(fb, d_reo, db_reo)
+                    base_v12_sha = changes_digest(db12)
+                    self.hardening["formatSensitivity"] = {
+                        "spacedMode": info_sp.get("indexMode"),
+                        "spacedReused": info_sp.get("reusedNodes", 0),
+                        "spacedShaMatch": changes_digest(db_sp) == base_v12_sha,
+                        "indentedMode": info_ind.get("indexMode"),
+                        "indentedReused": info_ind.get("reusedNodes", 0),
+                        "indentedShaMatch": changes_digest(db_ind) == base_v12_sha,
+                        "reorderedMode": info_reo.get("indexMode"),
+                        "reorderedReused": info_reo.get("reusedNodes", 0),
+                        "reorderedShaMatch": changes_digest(db_reo) == base_v12_sha,
                     }
+
+            if include_legacy and hasattr(engine, "upgrade_version_dir"):
+                leg_root = run_dir / "legacy"
+                leg_root.mkdir()
+                lv1 = leg_root / "100"
+                lv1.mkdir()
+                (lv1 / "file.json").symlink_to(raw_dir / "v1.json")
+                shutil.copy2(d1 / "index.db", lv1 / "index.db")
+                (lv1 / "info.json").write_bytes(engine.encode({"version": "100"}))
+                up_res = timed("legacy_cache_upgrade", lambda: engine.upgrade_version_dir(lv1))
+                lv2 = leg_root / "101"
+                lv2.mkdir()
+                (lv2 / "file.json").symlink_to(raw_dir / "v2.json")
+                info_post = timed("post_upgrade_delta_index", lambda: engine.build_index(lv2, "101"))
+                db_leg = run_dir / "cleg.db"
+                engine.compare(lv1, lv2, db_leg)
+                base_v12_sha = changes_digest(db12)
+                self.hardening["legacyUpgrade"] = {
+                    "upgraded": bool(up_res.get("upgraded")),
+                    "postUpgradeMode": info_post.get("indexMode"),
+                    "postUpgradeReused": info_post.get("reusedNodes", 0),
+                    "postUpgradeShaMatch": changes_digest(db_leg) == base_v12_sha,
+                }
 
             # Warm cached RPC reads (internal 100x + real Node -> Unix Socket -> Python Worker)
             svc_root = run_dir / "svc"
@@ -600,14 +734,14 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                 service.ROOT = orig_root
 
             node_res = _run_node_unix_socket_bench(
-                service, svc_root, db14, scale_cfg, check_concurrency=not is_baseline
+                service, svc_root, db14, scale_cfg, check_concurrency=not self.is_baseline
             )
             if node_res is not None:
-                samples["node_rpc_100x"].append(node_res["node_rpc_100x"])
-                samples["node_concurrent_pagination_12"].append(
+                self.samples["node_rpc_100x"].append(node_res["node_rpc_100x"])
+                self.samples["node_concurrent_pagination_12"].append(
                     node_res["node_concurrent_pagination_12"]
                 )
-                hardening["concurrentPagination"] = {
+                self.hardening["concurrentPagination"] = {
                     "ok": node_res["concurrentOk"],
                     "fail": node_res["concurrentFail"],
                     "total": node_res["concurrentTotal"],
@@ -615,25 +749,44 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                     "fdDelta": node_res["fdDelta"],
                 }
 
-            samples["incremental_pipeline_ms"].append(
-                samples["sparse_delta_index"][-1]
-                + samples["structural_delta_index"][-1]
-                + samples["compare_sparse_shared"][-1]
-                + samples["compare_structural_shared"][-1]
-                + samples["compare_sparse_to_structural"][-1]
-                + samples["warm_rpc_100x_encoded"][-1]
+            self.samples["incremental_pipeline_ms"].append(
+                self.samples["sparse_delta_index"][-1]
+                + self.samples["structural_delta_index"][-1]
+                + self.samples["compare_sparse_shared"][-1]
+                + self.samples["compare_structural_shared"][-1]
+                + self.samples["compare_sparse_to_structural"][-1]
+                + self.samples["warm_rpc_100x_encoded"][-1]
             )
-            samples["cold_large_to_export_ms"].append(
-                samples["full_index"][-1]
+            self.cpu_samples["incremental_pipeline_ms"].append(
+                self.cpu_samples["sparse_delta_index"][-1]
+                + self.cpu_samples["structural_delta_index"][-1]
+                + self.cpu_samples["compare_sparse_shared"][-1]
+                + self.cpu_samples["compare_structural_shared"][-1]
+                + self.cpu_samples["compare_sparse_to_structural"][-1]
+                + self.cpu_samples["warm_rpc_100x_encoded"][-1]
+            )
+            self.samples["cold_large_to_export_ms"].append(
+                self.samples["full_index"][-1]
                 + t_d4_ms
-                + samples["compare_full_large_diff"][-1]
-                + samples["aggregate_report_gz"][-1]
+                + self.samples["compare_full_large_diff"][-1]
+                + self.samples["aggregate_report_gz"][-1]
             )
-            samples["existing_base_small_edit_ms"].append(
-                samples["sparse_delta_index"][-1] + samples["compare_sparse_shared"][-1]
+            self.cpu_samples["cold_large_to_export_ms"].append(
+                self.cpu_samples["full_index"][-1]
+                + c_d4_ms
+                + self.cpu_samples["compare_full_large_diff"][-1]
+                + self.cpu_samples["aggregate_report_gz"][-1]
+            )
+            self.samples["existing_base_small_edit_ms"].append(
+                self.samples["sparse_delta_index"][-1]
+                + self.samples["compare_sparse_shared"][-1]
+            )
+            self.cpu_samples["existing_base_small_edit_ms"].append(
+                self.cpu_samples["sparse_delta_index"][-1]
+                + self.cpu_samples["compare_sparse_shared"][-1]
             )
 
-            if not verified_integrity:
+            if not self.verified_integrity:
                 for p in (
                     d1 / "index.db",
                     d2 / "delta.db",
@@ -652,7 +805,7 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                     k: agg14[k]
                     for k in ("rows", "byChange", "byNodeType", "byFrame", "byComponent")
                 }
-                digests = {
+                self.digests = {
                     "compare_sparse_shared": changes_digest(db12),
                     "compare_structural_shared": changes_digest(db13),
                     "compare_sparse_to_structural": changes_digest(db23),
@@ -669,7 +822,7 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                 full_idx_b = (d1 / "index.idx").stat().st_size if (d1 / "index.idx").is_file() else 0
                 dlt_db_b = (d2 / "delta.db").stat().st_size
                 dlt_idx_b = (d2 / "delta.idx").stat().st_size if (d2 / "delta.idx").is_file() else 0
-                disk = {
+                self.disk = {
                     "fullIndexDbMiB": round(full_db_b / 1e6, 2),
                     "fullIndexIdxMiB": round(full_idx_b / 1e6, 2),
                     "fullIndexMiB": round((full_db_b + full_idx_b) / 1e6, 2),
@@ -677,38 +830,184 @@ def run_benchmark(raw_dir, scale_cfg, iterations, snapshot_dir=None, is_baseline
                     "deltaIndexIdxKiB": round(dlt_idx_b / 1e3, 1),
                     "deltaIndexKiB": round((dlt_db_b + dlt_idx_b) / 1e3, 1),
                 }
-                verified_integrity = True
+                self.verified_integrity = True
+            self.rounds_completed += 1
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
-            shutil.rmtree(run_dir)
+    def _current_child_rss_mib(self):
+        # Live VmHWM of persistent figscan serve if still running, else RUSAGE_CHILDREN.
+        fs = getattr(self.engine, "_figscan", None)
+        proc = getattr(fs, "_proc", None) if fs is not None else None
+        if proc is not None and proc.poll() is None:
+            try:
+                for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines():
+                    if line.startswith("VmHWM:"):
+                        kb = int(line.split()[1])
+                        return round(kb / 1024.0, 1)
+            except OSError:
+                pass
+        return round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0, 1)
 
-    stats = {k: _stats(v) for k, v in samples.items() if v}
-    medians = {k: st["median"] for k, st in stats.items()}
-    if hasattr(engine, "_figscan"):
-        engine._figscan.close()
-    py_rss_mib = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
-    child_rss_mib = round(
-        resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0, 1
+    def snapshot(self, close_figscan=False):
+        if close_figscan and hasattr(self.engine, "_figscan"):
+            self.engine._figscan.close()
+        stats = {k: _stats(v) for k, v in self.samples.items() if v}
+        cpu_stats = {k: _stats(v) for k, v in self.cpu_samples.items() if v}
+        py_rss_mib = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+        child_rss_mib = self._current_child_rss_mib()
+        return {
+            "rounds": self.rounds_completed,
+            "mediansMs": {k: st["median"] for k, st in stats.items()},
+            "statsMs": stats,
+            "samplesMs": {k: [round(x, 2) for x in v] for k, v in self.samples.items() if v},
+            "cpuMediansMs": {k: st["median"] for k, st in cpu_stats.items()},
+            "cpuStatsMs": cpu_stats,
+            "cpuSamplesMs": {
+                k: [round(x, 2) for x in v] for k, v in self.cpu_samples.items() if v
+            },
+            "digests": self.digests,
+            "disk": self.disk,
+            "hardening": self.hardening,
+            "peakRssMiB": round(py_rss_mib + child_rss_mib, 1),
+            "pythonRssMiB": py_rss_mib,
+            "figscanRssMiB": child_rss_mib,
+            "snapshotMiB": round((self.raw_dir / "v1.json").stat().st_size / 1e6, 2),
+            "cgroup": _read_cgroup_limits(),
+        }
+
+    def close(self):
+        if hasattr(self.engine, "_figscan"):
+            self.engine._figscan.close()
+        self._tmp.cleanup()
+
+
+def _serve_worker_stream(raw_dir, scale_cfg, snapshot_dir=None, is_baseline=False):
+    """Line-delimited JSON worker loop for ABBA interleaved A/B execution."""
+    session = _BenchmarkSession(
+        raw_dir, scale_cfg, snapshot_dir=snapshot_dir, is_baseline=is_baseline
     )
-    return {
-        "mediansMs": medians,
-        "statsMs": stats,
-        "samplesMs": {k: [round(x, 2) for x in v] for k, v in samples.items() if v},
-        "digests": digests,
-        "disk": disk,
-        "hardening": hardening,
-        "peakRssMiB": round(py_rss_mib + child_rss_mib, 1),
-        "pythonRssMiB": py_rss_mib,
-        "figscanRssMiB": child_rss_mib,
-        "snapshotMiB": round((raw_dir / "v1.json").stat().st_size / 1e6, 2),
-    }
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            cmd = req["cmd"]
+            if cmd == "warmup":
+                session.warmup()
+                resp = {"ok": True}
+            elif cmd == "round":
+                session.run_round(
+                    int(req["round"]),
+                    include_slow=bool(req.get("includeSlow", False)),
+                    include_legacy=bool(req.get("includeLegacy", False)),
+                )
+                resp = {"ok": True, "rounds": session.rounds_completed}
+            elif cmd == "snapshot":
+                resp = {"ok": True, "result": session.snapshot(close_figscan=False)}
+            elif cmd == "finish":
+                resp = {"ok": True, "result": session.snapshot(close_figscan=True)}
+                sys.stdout.write(_PERF_SENTINEL + json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                break
+            else:
+                raise ValueError(f"unknown worker command: {cmd}")
+            sys.stdout.write(_PERF_SENTINEL + json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    finally:
+        session.close()
+
+
+class _PersistentWorkerClient:
+    """Parent-side client managing one persistent benchmark worker subprocess."""
+
+    def __init__(self, args, raw_dir, figscan_bin, snapshot_dir=None, is_baseline=False):
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--scale",
+            args.scale,
+            "--budgets",
+            str(args.budgets),
+            "--worker-raw-dir",
+            str(raw_dir),
+            "--worker-stream",
+        ]
+        if snapshot_dir is not None:
+            cmd.extend(["--worker-snapshot-dir", str(snapshot_dir)])
+        if is_baseline:
+            cmd.append("--worker-is-baseline")
+        env = dict(os.environ, FIGSCAN=str(figscan_bin))
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
+
+    def _call(self, payload):
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                err = self.proc.stderr.read()
+                rc = self.proc.wait()
+                raise RuntimeError(f"benchmark worker exited early (rc={rc}): {err}")
+            if line.startswith(_PERF_SENTINEL):
+                return json.loads(line[len(_PERF_SENTINEL) :])
+
+    def warmup(self):
+        return self._call({"cmd": "warmup"})
+
+    def run_round(self, it, include_slow=False, include_legacy=False):
+        return self._call(
+            {
+                "cmd": "round",
+                "round": it,
+                "includeSlow": include_slow,
+                "includeLegacy": include_legacy,
+            }
+        )
+
+    def snapshot(self):
+        return self._call({"cmd": "snapshot"})["result"]
+
+    def finish(self):
+        res = self._call({"cmd": "finish"})["result"]
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        rc = self.proc.wait(timeout=30)
+        if rc != 0:
+            err = self.proc.stderr.read()
+            raise RuntimeError(f"benchmark worker exited with code {rc}: {err}")
+        return res
+
+    def terminate(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
 
 
 def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
     failures = []
+    ab_only_failures = []
+    high_jitter_metrics = []
     rows = []
     ab_policy = cfg.get("abPolicy", {})
     default_reg_pct = float(ab_policy.get("defaultMaxRegressionPct", 20.0))
+    default_cpu_reg_pct = float(ab_policy.get("cpuMaxRegressionPct", 25.0))
     fast_abs_margin = float(ab_policy.get("fastOpMinAbsMarginMs", 4.0))
+    jitter_ratio_thr = float(ab_policy.get("retestJitterIqrRatio", 0.25))
 
     # 1. Full 64-character golden SHA-256 digests (diff rows, decompressed JSONL, full summary JSON)
     for name, expected in scale_cfg.get("goldenDigests", {}).items():
@@ -733,7 +1032,9 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
             )
         max_fd_delta = int(ab_policy.get("maxFdDelta", 4))
         if cp["fdDelta"] > max_fd_delta:
-            failures.append(f"FD leak detected during concurrent pagination: delta={cp['fdDelta']} > {max_fd_delta}")
+            failures.append(
+                f"FD leak detected during concurrent pagination: delta={cp['fdDelta']} > {max_fd_delta}"
+            )
 
     fs = h.get("formatSensitivity")
     if fs is not None:
@@ -787,12 +1088,18 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
                 f"A/B full index disk regression: {disk['fullIndexMiB']:.2f} MiB vs {base_full:.2f} MiB"
             )
 
-    # 4. Latency, speedup, and same-runner A/B regression checks
+    # 4. Latency (wall) AND CPU time, speedup, and same-runner ABBA regression checks
+    cpu_medians = result.get("cpuMediansMs", {})
+    cpu_stats = result.get("cpuStatsMs", {})
+    base_cpu_medians = ab_base.get("cpuMediansMs", {}) if ab_base else {}
+
     for metric, budget in scale_cfg["metrics"].items():
         if metric not in result["mediansMs"]:
             continue
         measured = result["mediansMs"][metric]
         st = result["statsMs"][metric]
+        measured_cpu = cpu_medians.get(metric) if metric not in EXTERNAL_CPU_METRICS else None
+        cpu_st = cpu_stats.get(metric) if measured_cpu is not None else None
         ref_ms = budget["baselineMs"]
         speedup_vs_ref = round(ref_ms / measured, 1) if measured > 0 else float("inf")
         limit = budget["strictMaxMs"] if strict else budget["maxMs"]
@@ -802,16 +1109,22 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
             else budget.get("minSpeedup")
         )
         ok = True
+        abs_failed = False
         if measured > limit:
             ok = False
+            abs_failed = True
             failures.append(
                 f"{metric}: {measured:.2f} ms exceeds {'strict ' if strict else ''}budget {limit:.2f} ms"
             )
         if min_sp is not None and speedup_vs_ref < min_sp:
             ok = False
+            abs_failed = True
             failures.append(
                 f"{metric}: speedup {speedup_vs_ref:.1f}x is below minimum {min_sp:.1f}x vs historical baseline"
             )
+
+        if measured > 0 and st["iqr"] > 5.0 and (st["iqr"] / measured) > jitter_ratio_thr:
+            high_jitter_metrics.append(metric)
 
         ab_base_ms = None
         ab_delta_pct = None
@@ -824,9 +1137,39 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
                     allowed_ms = max(ab_base_ms * (1.0 + max_reg / 100.0), ab_base_ms + fast_abs_margin)
                     if measured > allowed_ms:
                         ok = False
-                        failures.append(
-                            f"A/B regression in {metric}: {measured:.2f} ms vs base {ab_base_ms:.2f} ms ({ab_delta_pct:+.1f}%, allowed <= {allowed_ms:.2f} ms)"
+                        msg = (
+                            f"A/B wall regression in {metric}: {measured:.2f} ms vs base {ab_base_ms:.2f} ms "
+                            f"({ab_delta_pct:+.1f}%, allowed <= {allowed_ms:.2f} ms)"
                         )
+                        failures.append(msg)
+                        if not abs_failed:
+                            ab_only_failures.append(metric)
+
+        ab_base_cpu_ms = None
+        ab_cpu_delta_pct = None
+        if measured_cpu is not None and metric in base_cpu_medians:
+            ab_base_cpu_ms = base_cpu_medians[metric]
+            if ab_base_cpu_ms > 0:
+                ab_cpu_delta_pct = round(
+                    ((measured_cpu - ab_base_cpu_ms) / ab_base_cpu_ms) * 100.0, 1
+                )
+                if budget.get("abGate", True) and budget.get("cpuAbGate", True):
+                    max_cpu_reg = float(
+                        budget.get("cpuMaxRegressionPct", default_cpu_reg_pct)
+                    )
+                    allowed_cpu = max(
+                        ab_base_cpu_ms * (1.0 + max_cpu_reg / 100.0),
+                        ab_base_cpu_ms + fast_abs_margin,
+                    )
+                    if measured_cpu > allowed_cpu:
+                        ok = False
+                        msg = (
+                            f"A/B CPU regression in {metric}: {measured_cpu:.2f} ms vs base {ab_base_cpu_ms:.2f} ms "
+                            f"({ab_cpu_delta_pct:+.1f}%, allowed <= {allowed_cpu:.2f} ms)"
+                        )
+                        failures.append(msg)
+                        if not abs_failed:
+                            ab_only_failures.append(metric)
 
         rows.append(
             {
@@ -837,18 +1180,26 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
                 "p95Ms": st["p95"],
                 "iqrMs": st["iqr"],
                 "abDeltaPct": ab_delta_pct,
+                "abBaseCpuMs": ab_base_cpu_ms,
+                "measuredCpuMs": measured_cpu,
+                "cpuP95Ms": cpu_st["p95"] if cpu_st else None,
+                "cpuIqrMs": cpu_st["iqr"] if cpu_st else None,
+                "abCpuDeltaPct": ab_cpu_delta_pct,
                 "budgetMs": limit,
                 "speedupVsRef": speedup_vs_ref,
                 "status": "PASS" if ok else "FAIL",
             }
         )
-    return rows, failures
+    return rows, failures, {"abOnlyFailures": ab_only_failures, "highJitter": high_jitter_metrics}
 
 
-def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
+def format_markdown(
+    scale, result, rows, failures, ab_base=None, ab_ref=None, schedule_info=None
+):
     disk = result.get("disk", {})
+    cg = result.get("cgroup", {})
     lines = [
-        f"### Performance & Regression Gate (`{scale}` — {result['snapshotMiB']} MiB / snapshot)",
+        f"### Performance & Regression Gate (`{scale}` — {result['snapshotMiB']} MiB / snapshot, {result.get('rounds', 0)} rounds)",
         "",
         f"- **Combined Peak RSS**: `{result['peakRssMiB']} MiB` (Python `{result['pythonRssMiB']} MiB` + figscan `{result['figscanRssMiB']} MiB`)"
         + (f" vs Base `{ab_base['peakRssMiB']} MiB`" if ab_base else ""),
@@ -859,9 +1210,16 @@ def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
             if ab_base and ab_base.get("disk")
             else ""
         ),
+        f"- **Observed Cgroup ({cg.get('version', 'unknown')})**: `memory.max={cg.get('memoryMaxMiB')} MiB` (effective={cg.get('effectiveMemoryLimit')}), "
+        f"`memory.peak={cg.get('memoryPeakMiB')} MiB`, `cpu.max={cg.get('cpuMaxCores')} cores` (effective={cg.get('effectiveCpuLimit')})",
     ]
     if ab_ref:
-        lines.append(f"- **Same-Runner A/B Base Commit**: `{ab_ref}`")
+        sched = ""
+        if schedule_info:
+            sched = f" | Order: `{schedule_info['order']}`"
+            if schedule_info.get("retestRounds", 0) > 0:
+                sched += f" (+{schedule_info['retestRounds']} re-test rounds due to {schedule_info.get('retestReason')})"
+        lines.append(f"- **Same-Runner ABBA Base Commit**: `{ab_ref}`{sched}")
     h = result.get("hardening", {})
     if "concurrentPagination" in h:
         cp = h["concurrentPagination"]
@@ -888,8 +1246,8 @@ def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
     if ab_base is not None:
         lines.extend(
             [
-                "| Metric | Base (median) | Candidate (median) | Delta vs Base | IQR | Gate Budget | Status |",
-                "|---|---:|---:|---:|---:|---:|:---:|",
+                "| Metric | Base Wall | Cand Wall | Wall Δ | Base CPU | Cand CPU | CPU Δ | P95 / IQR | Budget | Status |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
             ]
         )
         base_cp_failed = bool(
@@ -904,19 +1262,23 @@ def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
             else:
                 b_str = f"{r['abBaseMs']:.2f} ms" if r["abBaseMs"] is not None else "n/a"
                 d_str = f"**{r['abDeltaPct']:+.1f}%**" if r["abDeltaPct"] is not None else "n/a"
+            bc_str = f"{r['abBaseCpuMs']:.2f} ms" if r["abBaseCpuMs"] is not None else "n/a"
+            cc_str = f"{r['measuredCpuMs']:.2f} ms" if r["measuredCpuMs"] is not None else "n/a"
+            dc_str = f"**{r['abCpuDeltaPct']:+.1f}%**" if r["abCpuDeltaPct"] is not None else "n/a"
             lines.append(
-                f"| `{r['metric']}` | {b_str} | {r['measuredMs']:.2f} ms | {d_str} | ±{r['iqrMs']:.2f} ms | <= {r['budgetMs']:.2f} ms | {r['status']} |"
+                f"| `{r['metric']}` | {b_str} | {r['measuredMs']:.2f} ms | {d_str} | {bc_str} | {cc_str} | {dc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {r['budgetMs']:.0f} ms | {r['status']} |"
             )
     else:
         lines.extend(
             [
-                "| Metric | 3038138 Ref | Measured (median) | IQR | Gate Budget | Speedup | Status |",
-                "|---|---:|---:|---:|---:|---:|:---:|",
+                "| Metric | 3038138 Ref | Wall (med) | CPU (med) | P95 / IQR | Budget | Speedup | Status |",
+                "|---|---:|---:|---:|---:|---:|---:|:---:|",
             ]
         )
         for r in rows:
+            cc_str = f"{r['measuredCpuMs']:.2f} ms" if r["measuredCpuMs"] is not None else "n/a"
             lines.append(
-                f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | ±{r['iqrMs']:.2f} ms | <= {r['budgetMs']:.2f} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
+                f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | {cc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {r['budgetMs']:.0f} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
             )
     lines.append("")
     if failures:
@@ -925,7 +1287,7 @@ def format_markdown(scale, result, rows, failures, ab_base=None, ab_ref=None):
             lines.append(f"- {f}")
     else:
         lines.append(
-            "**GATE PASSED:** All latency budgets, A/B regression tolerances, full 64-char SHA-256 digests, "
+            "**GATE PASSED:** All wall-clock and CPU-time budgets, ABBA regression tolerances, full 64-char SHA-256 digests, "
             "SQLite integrity checks, concurrent pagination, format sensitivity, legacy upgrade, disk, and RSS limits passed."
         )
     return "\n".join(lines)
@@ -940,6 +1302,11 @@ def write_csv(csv_path, rows):
         "p95Ms",
         "iqrMs",
         "abDeltaPct",
+        "abBaseCpuMs",
+        "measuredCpuMs",
+        "cpuP95Ms",
+        "cpuIqrMs",
+        "abCpuDeltaPct",
         "budgetMs",
         "speedupVsRef",
         "status",
@@ -949,36 +1316,6 @@ def write_csv(csv_path, rows):
         w.writeheader()
         for r in rows:
             w.writerow(r)
-
-
-def _run_worker_subprocess(args, raw_dir, figscan_bin, snapshot_dir=None, is_baseline=False):
-    cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "--scale",
-        args.scale,
-        "--iterations",
-        str(args.iterations),
-        "--budgets",
-        str(args.budgets),
-        "--worker-raw-dir",
-        str(raw_dir),
-    ]
-    if snapshot_dir is not None:
-        cmd.extend(["--worker-snapshot-dir", str(snapshot_dir)])
-    if is_baseline:
-        cmd.append("--worker-is-baseline")
-    env = dict(os.environ, FIGSCAN=str(figscan_bin))
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr.decode(errors="replace"))
-        raise RuntimeError(f"benchmark worker exited with code {proc.returncode}")
-    # Filter stdout for the final JSON line (worker may log RPC lines on stdout)
-    for line in reversed(proc.stdout.decode(errors="replace").splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
-    raise RuntimeError(f"benchmark worker produced no JSON output: {proc.stderr.decode(errors='replace')}")
 
 
 def _extract_git_ref(git_ref, dest_dir):
@@ -1005,8 +1342,14 @@ def main():
     parser.add_argument(
         "--iterations",
         type=int,
-        default=3,
-        help="Number of benchmark iterations to take median over (default: 3).",
+        default=4,
+        help="Number of benchmark rounds to take median over (default: 4, balanced ABBA).",
+    )
+    parser.add_argument(
+        "--max-retest-rounds",
+        type=int,
+        default=2,
+        help="Maximum extra ABBA rounds on high jitter or borderline A/B failure (default: 2).",
     )
     parser.add_argument(
         "--budgets",
@@ -1018,7 +1361,7 @@ def main():
         "--ab-base",
         type=str,
         default=None,
-        help="Optional git ref (commit/branch) to build and run on the same runner for A/B gating.",
+        help="Optional git ref (commit/branch) to build and run on the same runner in ABBA interleaved order.",
     )
     parser.add_argument(
         "--strict",
@@ -1046,6 +1389,7 @@ def main():
     parser.add_argument("--worker-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-snapshot-dir", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-is-baseline", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-stream", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gen-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -1056,25 +1400,27 @@ def main():
         generate_fixtures(args.gen_raw_dir, scale_cfg)
         return
 
-    if args.worker_raw_dir is not None:
-        result = run_benchmark(
+    if args.worker_raw_dir is not None and args.worker_stream:
+        _serve_worker_stream(
             args.worker_raw_dir,
             scale_cfg,
-            max(1, args.iterations),
             snapshot_dir=args.worker_snapshot_dir,
             is_baseline=args.worker_is_baseline,
         )
-        print(json.dumps(result))
         return
 
     ab_base_res = None
     ab_ref_resolved = None
+    schedule_info = None
+    n_rounds = max(1, args.iterations)
+    slow_rounds = min(3, n_rounds)
+
     with tempfile.TemporaryDirectory() as work_tmp:
         work_path = Path(work_tmp)
         cand_figscan = ensure_figscan(work_path)
         raw_dir = work_path / "raw"
         raw_dir.mkdir()
-        # Generate fixtures in a separate short-lived process so parent/worker ru_maxrss stays clean.
+        # Generate fixtures in a separate short-lived process so worker ru_maxrss stays clean.
         subprocess.run(
             [
                 sys.executable,
@@ -1089,30 +1435,112 @@ def main():
             check=True,
         )
 
-        if args.ab_base:
-            ab_ref_resolved = subprocess.check_output(
-                ["git", "rev-parse", "--short", args.ab_base], cwd=str(REPO_ROOT), text=True
-            ).strip()
-            base_tree = work_path / "base_repo"
-            _extract_git_ref(args.ab_base, base_tree)
-            base_figscan = build_figscan_from_dir(
-                base_tree / "snapshot" / "scanner", work_path / "figscan_base"
-            )
-            ab_base_res = _run_worker_subprocess(
-                args,
-                raw_dir,
-                base_figscan,
-                snapshot_dir=base_tree / "snapshot",
-                is_baseline=True,
-            )
+        cand_worker = _PersistentWorkerClient(args, raw_dir, cand_figscan)
+        base_worker = None
+        try:
+            if args.ab_base:
+                ab_ref_resolved = subprocess.check_output(
+                    ["git", "rev-parse", "--short", args.ab_base],
+                    cwd=str(REPO_ROOT),
+                    text=True,
+                ).strip()
+                base_tree = work_path / "base_repo"
+                _extract_git_ref(args.ab_base, base_tree)
+                base_figscan = build_figscan_from_dir(
+                    base_tree / "snapshot" / "scanner", work_path / "figscan_base"
+                )
+                base_worker = _PersistentWorkerClient(
+                    args,
+                    raw_dir,
+                    base_figscan,
+                    snapshot_dir=base_tree / "snapshot",
+                    is_baseline=True,
+                )
 
-        result = _run_worker_subprocess(args, raw_dir, cand_figscan)
+                # Uniform warmup on both persistent workers before round 0.
+                base_worker.warmup()
+                cand_worker.warmup()
 
-    rows, failures = evaluate_gate(
+                # Balanced ABBA per-round interleaved execution: A-B, B-A, A-B, B-A, ...
+                order_seq = []
+                for r in range(n_rounds):
+                    inc_slow = r < slow_rounds
+                    inc_leg = r == 0
+                    if r % 2 == 0:
+                        base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                        cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                        order_seq.append("AB")
+                    else:
+                        cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                        base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                        order_seq.append("BA")
+
+                # Bounded re-test if high dispersion or borderline A/B regression detected.
+                retest_rounds = 0
+                retest_reason = None
+                max_retest = max(
+                    0,
+                    min(
+                        args.max_retest_rounds,
+                        int(cfg.get("abPolicy", {}).get("retestMaxRounds", 2)),
+                    ),
+                )
+                if max_retest > 0:
+                    snap_base = base_worker.snapshot()
+                    snap_cand = cand_worker.snapshot()
+                    _, _, diag = evaluate_gate(
+                        cfg, scale_cfg, snap_cand, ab_base=snap_base, strict=args.strict
+                    )
+                    if diag["abOnlyFailures"] or diag["highJitter"]:
+                        retest_reason = (
+                            f"borderline A/B ({','.join(diag['abOnlyFailures'])})"
+                            if diag["abOnlyFailures"]
+                            else f"high jitter ({','.join(diag['highJitter'][:3])})"
+                        )
+                        for extra in range(max_retest):
+                            r_idx = n_rounds + extra
+                            if r_idx % 2 == 0:
+                                base_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                cand_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                order_seq.append("AB")
+                            else:
+                                cand_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                base_worker.run_round(r_idx, include_slow=False, include_legacy=False)
+                                order_seq.append("BA")
+                            retest_rounds += 1
+
+                schedule_info = {
+                    "order": "-".join(order_seq),
+                    "baseRounds": n_rounds,
+                    "retestRounds": retest_rounds,
+                    "retestReason": retest_reason,
+                }
+                ab_base_res = base_worker.finish()
+                result = cand_worker.finish()
+            else:
+                cand_worker.warmup()
+                for r in range(n_rounds):
+                    cand_worker.run_round(
+                        r, include_slow=(r < slow_rounds), include_legacy=(r == 0)
+                    )
+                result = cand_worker.finish()
+        except Exception:
+            if base_worker is not None:
+                base_worker.terminate()
+            cand_worker.terminate()
+            raise
+
+    rows, failures, diag = evaluate_gate(
         cfg, scale_cfg, result, ab_base=ab_base_res, strict=args.strict
     )
     md = format_markdown(
-        args.scale, result, rows, failures, ab_base=ab_base_res, ab_ref=ab_ref_resolved
+        args.scale,
+        result,
+        rows,
+        failures,
+        ab_base=ab_base_res,
+        ab_ref=ab_ref_resolved,
+        schedule_info=schedule_info,
     )
     print(md)
 
@@ -1130,6 +1558,8 @@ def main():
                     "scale": args.scale,
                     "strict": args.strict,
                     "abBaseRef": ab_ref_resolved,
+                    "schedule": schedule_info,
+                    "diagnostics": diag,
                     "passed": not failures,
                     "failures": failures,
                     "rows": rows,

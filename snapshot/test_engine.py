@@ -1407,4 +1407,433 @@ if (seen.size !== 650) process.exit(4);
             hashlib.sha256(gzip.decompress(gz_py.read_bytes())).hexdigest(),
         )
 
+    def test_atomic_cache_migration_fault_injection_sigkill_and_concurrency(self):
+        """P1: Generation-based atomic index switching must keep caches readable immediately
+        after ENOSPC/EIO/PermissionError/SIGKILL at any boundary without retrying migration,
+        support concurrent readers and callers, preserve hard-linked bases, and clean leftovers."""
+        import aggregate
+        import concurrent.futures
+        import errno
+        import gzip
+        import hashlib
+        import os
+        import shutil
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        def make_doc(version, text2, extra_nodes=0):
+            kids = [
+                {
+                    "id": str(i + 1),
+                    "name": f"N{i + 1}",
+                    "type": "TEXT",
+                    "characters": text2 if i == 1 else f"val-{i + 1}",
+                }
+                for i in range(100 + extra_nodes)
+            ]
+            return {
+                "version": version,
+                "lastModified": "2026-01-01T00:00:00Z",
+                "document": {
+                    "id": "0:0",
+                    "name": "Doc",
+                    "type": "DOCUMENT",
+                    "children": [
+                        {
+                            "id": "0:1",
+                            "name": "Page 1",
+                            "type": "CANVAS",
+                            "children": [
+                                {
+                                    "id": "0:2",
+                                    "name": "Frame 1",
+                                    "type": "FRAME",
+                                    "children": kids,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+
+        def build_legacy_full(d, version, doc):
+            d.mkdir(parents=True, exist_ok=True)
+            raw = d / "file.json"
+            raw.write_bytes(engine.encode(doc))
+            with contextlib.closing(sqlite3.connect(d / "index.db")) as db:
+                info = engine.index_file(raw, db, version)
+            (d / "info.json").write_bytes(engine.encode(info))
+            self.assertFalse(engine.has_current_idx(d))
+            return info
+
+        def build_legacy_delta(d, base_d, version, doc):
+            d.mkdir(parents=True, exist_ok=True)
+            raw = d / "file.json"
+            raw.write_bytes(engine.encode(doc))
+            os.link(base_d / "index.db", d / "index.db")
+            with (
+                contextlib.closing(sqlite3.connect(d / "index.db")) as base_db,
+                contextlib.closing(sqlite3.connect(d / "delta.db")) as delta_db,
+            ):
+                info = engine.index_file(raw, delta_db, version, base_db)
+            (d / "info.json").write_bytes(engine.encode(info))
+            self.assertTrue((base_d / "index.db").samefile(d / "index.db"))
+            self.assertFalse(engine.has_current_idx(d))
+            return info
+
+        def read_node_chars(d, nid="2"):
+            with (
+                contextlib.closing(engine.connect(d)) as db,
+                (d / "file.json").open("rb") as raw,
+            ):
+                row = db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+                self.assertIsNotNone(row)
+                return engine.attributes(raw, row)["characters"]
+
+        def read_all_ids_valid(d):
+            with (
+                contextlib.closing(engine.connect(d)) as db,
+                (d / "file.json").open("rb") as raw,
+            ):
+                rows = db.execute("SELECT * FROM nodes ORDER BY pos").fetchall()
+                for r in rows:
+                    self.assertEqual(engine.attributes(raw, r)["id"], r["id"])
+                return len(rows)
+
+        doc_100 = make_doc("100", "A much longer initial characters payload for offset shift")
+        doc_101 = make_doc("101", "B")  # sparse delta vs 100
+        doc_102 = make_doc("102", "C-struct", extra_nodes=5)  # structural delta vs 100
+        doc_103 = make_doc("103", "B")  # new v2 full base with DIFFERENT offsets from 100!
+
+        # 1. Exact Codex atomic.py repro + ENOSPC at EVERY file replacement boundary
+        #    for BOTH sparse delta (101) and structural delta (102).
+        for mode_label, delta_ver, delta_doc, expected_chars, expected_nodes in [
+            ("sparse", "101", doc_101, "B", 103),
+            ("structural", "102", doc_102, "C-struct", 108),
+        ]:
+            for target_file, exc_obj in [
+                ("index.gen", OSError(errno.ENOSPC, "ENOSPC")),
+                ("index.db", OSError(errno.ENOSPC, "ENOSPC")),
+                ("delta.db", OSError(errno.ENOSPC, "ENOSPC")),
+                ("index.idx", OSError(errno.ENOSPC, "ENOSPC")),
+                ("delta.idx", OSError(errno.ENOSPC, "ENOSPC")),
+                ("info.json", OSError(errno.ENOSPC, "ENOSPC")),
+                ("index.gen", OSError(errno.EIO, "EIO")),
+                ("index.gen", PermissionError(errno.EACCES, "EACCES")),
+            ]:
+                case_dir = self.root / f"case_{mode_label}_{target_file}_{exc_obj.errno}"
+                v100 = case_dir / "100"
+                vd = case_dir / delta_ver
+                v103 = case_dir / "103"
+                v_sibling = case_dir / "104"  # shares legacy 100/index.db
+                build_legacy_full(v100, "100", doc_100)
+                build_legacy_delta(vd, v100, delta_ver, delta_doc)
+                build_legacy_delta(v_sibling, v100, "104", make_doc("104", "SIBLING"))
+
+                # Independent v2 full checkpoint with different offsets from 100.
+                v103_iso = self.root / f"iso_{mode_label}_{target_file}_{exc_obj.errno}"
+                v103_iso.mkdir()
+                (v103_iso / "file.json").write_bytes(engine.encode(doc_103))
+                info103 = engine.build_index(v103_iso, "103")
+                self.assertEqual(info103["indexMode"], "full")
+                v103_iso.rename(v103)
+
+                # Reference diff SHA-256 before upgrade (auto-migrate off)
+                ref_db = case_dir / "ref.db"
+                with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                    engine.compare(v100, vd, ref_db)
+                ref_sha = self._changes_sha256(ref_db)
+                self.assertEqual(read_node_chars(vd), expected_chars)
+
+                orig_replace = os.replace
+
+                def failing_replace(src, dst, _orig=orig_replace, _tgt=vd / target_file, _exc=exc_obj):
+                    if Path(dst) == _tgt:
+                        raise _exc
+                    return _orig(src, dst)
+
+                with patch.object(os, "replace", failing_replace):
+                    res = engine.upgrade_version_dir(vd, base_dir=v103)
+
+                if target_file == "index.gen":
+                    # Failure BEFORE atomic commit: legacy cache untouched & immediately readable!
+                    self.assertFalse(res["upgraded"])
+                    self.assertEqual(res["reason"], "os_error")
+                    self.assertFalse(engine.has_current_idx(vd))
+                else:
+                    # Failure AFTER index.gen atomic commit (info.json or top-level mirror):
+                    # index.gen already committed cleanly to immutable gen_dir!
+                    self.assertTrue(res["upgraded"])
+                    self.assertTrue(engine.has_current_idx(vd))
+
+                # CRITICAL: First read immediately after failure MUST succeed WITHOUT retrying migration!
+                self.assertEqual(read_node_chars(vd), expected_chars)
+                self.assertEqual(read_all_ids_valid(vd), expected_nodes)
+                # Sibling sharing legacy 100/index.db must stay intact.
+                self.assertEqual(read_node_chars(v_sibling), "SIBLING")
+                after_fail_db = case_dir / "after_fail.db"
+                with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                    engine.compare(v100, vd, after_fail_db)
+                self.assertEqual(self._changes_sha256(after_fail_db), ref_sha)
+
+                # Retry without fault -> completes cleanly, links to v103, and matches SHA-256.
+                retry = engine.upgrade_version_dir(vd, base_dir=v103)
+                self.assertTrue(engine.has_current_idx(vd))
+                if target_file == "index.gen":
+                    self.assertTrue(retry["upgraded"])
+                else:
+                    self.assertTrue(retry.get("alreadyCurrent"))
+                self.assertEqual(read_node_chars(vd), expected_chars)
+                self.assertTrue((v103 / "index.db").samefile(vd / "index.db"))
+                self.assertTrue((v103 / "index.idx").samefile(vd / "index.idx"))
+                self.assertEqual(read_node_chars(v_sibling), "SIBLING")
+                after_ok_db = case_dir / "after_ok.db"
+                engine.compare(v100, vd, after_ok_db)
+                self.assertEqual(self._changes_sha256(after_ok_db), ref_sha)
+
+                # No leftover temp files or multiple stale .idxgen.* dirs.
+                gen_dirs = [e for e in vd.iterdir() if e.name.startswith(engine._GEN_DIR_PREFIX)]
+                self.assertEqual(len(gen_dirs), 1)
+                self.assertFalse(
+                    any(
+                        e.name.startswith(
+                            (
+                                engine._UPGRADE_TMP_PREFIX,
+                                engine._GEN_PTR_TMP_PREFIX,
+                                engine._MIRROR_TMP_PREFIX,
+                                engine._INFO_TMP_PREFIX,
+                            )
+                        )
+                        for e in vd.iterdir()
+                    )
+                )
+
+        # 2. Staging write failure (_write_file_durable ENOSPC) leaves legacy intact and cleans gen_dir.
+        stage_fail_dir = self.root / "case_stage_write_fail"
+        sf100 = stage_fail_dir / "100"
+        sf101 = stage_fail_dir / "101"
+        build_legacy_full(sf100, "100", doc_100)
+        build_legacy_delta(sf101, sf100, "101", doc_101)
+        with patch.object(
+            engine, "_write_file_durable", side_effect=OSError(errno.ENOSPC, "ENOSPC")
+        ):
+            r_sf = engine.upgrade_version_dir(sf101)
+        self.assertFalse(r_sf["upgraded"])
+        self.assertEqual(r_sf["reason"], "os_error")
+        self.assertEqual(read_node_chars(sf101), "B")
+        self.assertEqual(
+            [e for e in sf101.iterdir() if e.name.startswith(engine._GEN_DIR_PREFIX)],
+            [],
+        )
+
+        # 3. Real subprocess SIGKILL mid-migration (both BEFORE and AFTER index.gen flip) + restart cleanup.
+        snap_dir = Path(__file__).resolve().parent
+        for kill_stage in ("before_commit", "after_commit"):
+            sk_dir = self.root / f"sigkill_{kill_stage}"
+            sk100 = sk_dir / "100"
+            sk101 = sk_dir / "101"
+            sk103_iso = self.root / f"sigkill_iso_{kill_stage}"
+            build_legacy_full(sk100, "100", doc_100)
+            build_legacy_delta(sk101, sk100, "101", doc_101)
+            sk103_iso.mkdir()
+            (sk103_iso / "file.json").write_bytes(engine.encode(doc_103))
+            engine.build_index(sk103_iso, "103")
+            sk103 = sk_dir / "103"
+            sk103_iso.rename(sk103)
+
+            ref_sk_db = sk_dir / "ref.db"
+            with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                engine.compare(sk100, sk101, ref_sk_db)
+            ref_sk_sha = self._changes_sha256(ref_sk_db)
+
+            ready_flag = sk_dir / "ready.flag"
+            child_code = f"""
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {json.dumps(str(snap_dir))})
+import engine
+orig_replace = os.replace
+target_ptr = Path({json.dumps(str(sk101 / "index.gen"))})
+target_mirror = Path({json.dumps(str(sk101 / "index.db"))})
+flag = Path({json.dumps(str(ready_flag))})
+stage = {json.dumps(kill_stage)}
+def hooked(src, dst):
+    if stage == "before_commit" and Path(dst) == target_ptr:
+        flag.write_text("ready")
+        time.sleep(30)
+    res = orig_replace(src, dst)
+    if stage == "after_commit" and Path(dst) == target_ptr:
+        flag.write_text("ready")
+        time.sleep(30)
+    return res
+os.replace = hooked
+engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.dumps(str(sk103))}))
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                env=os.environ.copy(),
+            )
+            deadline = time.monotonic() + 10
+            while not ready_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready_flag.exists(), f"child did not reach {kill_stage}")
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+
+            # Immediately after SIGKILL (before cleanup or retry), cache MUST read cleanly!
+            self.assertEqual(read_node_chars(sk101), "B")
+            self.assertEqual(read_all_ids_valid(sk101), 103)
+            after_kill_db = sk_dir / "after_kill.db"
+            with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                engine.compare(sk100, sk101, after_kill_db)
+            self.assertEqual(self._changes_sha256(after_kill_db), ref_sk_sha)
+
+            # Worker restart cleanup removes leftover temps/stale generations and finishes mirroring.
+            engine.cleanup_upgrade_temps(sk101)
+            self.assertFalse(
+                any(
+                    e.name.startswith(
+                        (
+                            engine._GEN_PTR_TMP_PREFIX,
+                            engine._MIRROR_TMP_PREFIX,
+                            engine._INFO_TMP_PREFIX,
+                        )
+                    )
+                    for e in sk101.iterdir()
+                )
+            )
+            if kill_stage == "before_commit":
+                self.assertFalse(engine.has_current_idx(sk101))
+                self.assertEqual(
+                    [e for e in sk101.iterdir() if e.name.startswith(engine._GEN_DIR_PREFIX)],
+                    [],
+                )
+                self.assertTrue(engine.upgrade_version_dir(sk101, base_dir=sk103)["upgraded"])
+            else:
+                self.assertTrue(engine.has_current_idx(sk101))
+                self.assertTrue((sk103 / "index.db").samefile(sk101 / "index.db"))
+            self.assertEqual(read_node_chars(sk101), "B")
+
+        # 4. Concurrent readers (node reads, pagination, summary, export) + concurrent upgraders.
+        conc_root = self.root / "conc_cache"
+        token = "tok-atomic-conc"
+        ns = conc_root / engine.digest(
+            engine.encode([engine.digest(token.encode()), "fkAtomic", False])
+        )
+        c100 = ns / "100"
+        c101 = ns / "101"
+        build_legacy_full(c100, "100", doc_100)
+        build_legacy_delta(c101, c100, "101", doc_101)
+        job = engine.digest(
+            engine.encode([ns.name, ["fkAtomic", ["100", "101"], False, []]])
+        )
+        job_db = ns / (job + ".db")
+        with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+            cmp_meta = engine.compare(c100, c101, job_db)
+        ref_conc_sha = self._changes_sha256(job_db)
+        total_changes = cmp_meta["added"] + cmp_meta["modified"] + cmp_meta["removed"]
+        job_gz = ns / (job + ".gz")
+        with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+            agg_ref = aggregate.report([c100, c101], job_db, job_gz, total_changes)
+        ref_jsonl_sha = hashlib.sha256(gzip.decompress(job_gz.read_bytes())).hexdigest()
+        cmp_meta.update(state="ready", jobId=job, aggregate=agg_ref)
+        (ns / (job + ".json")).write_bytes(engine.encode(cmp_meta))
+
+        stop_readers = threading.Event()
+        reader_errors = []
+
+        def reader_worker(idx):
+            try:
+                while not stop_readers.is_set():
+                    if read_node_chars(c101) != "B":
+                        raise AssertionError("corrupt node chars during concurrent upgrade")
+                    with service.lock:
+                        rn = service.dispatch(
+                            "figma_read_nodes",
+                            {"fileKey": "fkAtomic", "version": "101", "nodeIds": ["2"]},
+                            token,
+                        )
+                        if rn["nodes"]["2"]["characters"] != "B":
+                            raise AssertionError("bad figma_read_nodes")
+                        pg = service.dispatch(
+                            "figma_compare_result",
+                            {
+                                "fileKey": "fkAtomic",
+                                "fromVersion": "100",
+                                "toVersion": "101",
+                                "view": "page",
+                                "offset": 0,
+                                "limit": 10,
+                            },
+                            token,
+                        )
+                        if pg["state"] != "ready" or pg["total"] != total_changes:
+                            raise AssertionError("bad page read")
+                        sm = service.dispatch(
+                            "figma_compare_result",
+                            {
+                                "fileKey": "fkAtomic",
+                                "fromVersion": "100",
+                                "toVersion": "101",
+                                "view": "summary",
+                            },
+                            token,
+                        )
+                        if sm["summary"]["rows"] != total_changes:
+                            raise AssertionError("bad summary read")
+                        ex = service.dispatch(
+                            "figma_compare_result",
+                            {
+                                "fileKey": "fkAtomic",
+                                "fromVersion": "100",
+                                "toVersion": "101",
+                                "view": "export",
+                            },
+                            token,
+                        )
+                        if ex["rows"] != total_changes:
+                            raise AssertionError("bad export ticket")
+            except Exception as exc:  # noqa: BLE001
+                reader_errors.append(f"reader-{idx}: {exc!r}")
+
+        with patch.object(service, "ROOT", conc_root):
+            readers = [threading.Thread(target=reader_worker, args=(i,)) for i in range(4)]
+            for t in readers:
+                t.start()
+            try:
+                # First upgrade 100 concurrently from 4 threads, then 101 concurrently from 6 threads.
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    res100 = list(pool.map(lambda _: engine.upgrade_version_dir(c100), range(4)))
+                    self.assertEqual(sum(1 for r in res100 if r.get("upgraded")), 1)
+                    self.assertEqual(sum(1 for r in res100 if r.get("alreadyCurrent")), 3)
+
+                    res101 = list(pool.map(lambda _: engine.upgrade_version_dir(c101), range(6)))
+                    self.assertEqual(sum(1 for r in res101 if r.get("upgraded")), 1)
+                    self.assertEqual(sum(1 for r in res101 if r.get("alreadyCurrent")), 5)
+                time.sleep(0.05)
+            finally:
+                stop_readers.set()
+                for t in readers:
+                    t.join(timeout=5)
+        self.assertEqual(reader_errors, [])
+        self.assertTrue((c100 / "index.db").samefile(c101 / "index.db"))
+        self.assertTrue((c100 / "index.idx").samefile(c101 / "index.idx"))
+
+        # Post-migration Go diff + Go aggregate must match pre-migration SHA-256 identically.
+        post_db = self.root / "post_conc.db"
+        post_gz = self.root / "post_conc.gz"
+        engine.compare(c100, c101, post_db)
+        self.assertEqual(self._changes_sha256(post_db), ref_conc_sha)
+        post_agg = aggregate.report([c100, c101], post_db, post_gz, total_changes)
+        for k in ("rows", "byChange", "byNodeType", "byFrame", "byComponent"):
+            self.assertEqual(post_agg[k], agg_ref[k])
+        self.assertEqual(
+            hashlib.sha256(gzip.decompress(post_gz.read_bytes())).hexdigest(),
+            ref_jsonl_sha,
+        )
+
+
 

@@ -37,18 +37,22 @@ type strLoc struct {
 }
 
 type docScanner struct {
-	js       *jsonStream
-	useSHA   bool
-	hashLen  int
-	count    uint32
-	hashers  []nodeHasher
-	nodeDups []dupSet
-	valDups  []dupSet
-	baseMmap []byte
-	keyBuf   []byte
-	valBuf   []byte
-	hashBuf  [32]byte
-	pages    []pageInfo
+	js            *jsonStream
+	useSHA        bool
+	hashLen       int
+	count         uint32
+	hashers       []nodeHasher
+	nodeDups      []dupSet
+	valDups       []dupSet
+	childJSONBufs [][]byte
+	idBufs        [][]byte
+	nameBufs      [][]byte
+	kindBufs      [][]byte
+	baseMmap      []byte
+	keyBuf        []byte
+	valBuf        []byte
+	hashBuf       [32]byte
+	pages         []pageInfo
 
 	mode     int // 0=jsonl, 1=bin, 2=full, 3=delta
 	bw       *bufio.Writer
@@ -90,12 +94,16 @@ var errNewBase = errors.New("new base required")
 
 func (s *docScanner) initStacks() {
 	if len(s.hashers) == 0 {
-		s.hashers = make([]nodeHasher, 16)
+		s.hashers = make([]nodeHasher, 8)
 		for i := range s.hashers {
 			s.hashers[i].Init(s.useSHA)
 		}
-		s.nodeDups = make([]dupSet, 16)
-		s.valDups = make([]dupSet, 64)
+		s.nodeDups = make([]dupSet, 8)
+		s.valDups = make([]dupSet, 16)
+		s.childJSONBufs = make([][]byte, 8)
+		s.idBufs = make([][]byte, 8)
+		s.nameBufs = make([][]byte, 8)
+		s.kindBufs = make([][]byte, 8)
 	}
 }
 
@@ -121,6 +129,21 @@ func (s *docScanner) getNodeDup(depth int) *dupSet {
 	return &s.nodeDups[depth]
 }
 
+func (s *docScanner) ensureDepthBufs(depth int) {
+	if depth >= len(s.childJSONBufs) {
+		n := depth + 16
+		grow := func(cur [][]byte) [][]byte {
+			nb := make([][]byte, n)
+			copy(nb, cur)
+			return nb
+		}
+		s.childJSONBufs = grow(s.childJSONBufs)
+		s.idBufs = grow(s.idBufs)
+		s.nameBufs = grow(s.nameBufs)
+		s.kindBufs = grow(s.kindBufs)
+	}
+}
+
 func internKindIdx(kinds *[]string, km map[string]uint16, k string) uint16 {
 	if idx, ok := km[k]; ok {
 		return idx
@@ -131,16 +154,27 @@ func internKindIdx(kinds *[]string, km map[string]uint16, k string) uint16 {
 	return idx
 }
 
-func internName(pool *[]byte, np map[string]strLoc, name string) (uint32, uint32) {
+func internKindIdxBytes(kinds *[]string, km map[string]uint16, k []byte) uint16 {
+	if idx, ok := km[string(k)]; ok {
+		return idx
+	}
+	ks := string(k)
+	idx := uint16(len(*kinds))
+	*kinds = append(*kinds, ks)
+	km[ks] = idx
+	return idx
+}
+
+func internNameBytes(pool *[]byte, np map[string]strLoc, name []byte) (uint32, uint32) {
 	if len(name) <= 64 {
-		if loc, ok := np[name]; ok {
+		if loc, ok := np[string(name)]; ok {
 			return loc.off, loc.ln
 		}
 		off := uint32(len(*pool))
 		*pool = append(*pool, name...)
 		ln := uint32(len(name))
 		if len(np) < 16384 {
-			np[name] = strLoc{off: off, ln: ln}
+			np[string(name)] = strLoc{off: off, ln: ln}
 		}
 		return off, ln
 	}
@@ -149,26 +183,19 @@ func internName(pool *[]byte, np map[string]strLoc, name string) (uint32, uint32
 	return off, uint32(len(name))
 }
 
-func appendStr(pool *[]byte, str string) (uint32, uint32) {
+func appendBytes(pool *[]byte, b []byte) (uint32, uint32) {
 	off := uint32(len(*pool))
-	*pool = append(*pool, str...)
-	return off, uint32(len(str))
+	*pool = append(*pool, b...)
+	return off, uint32(len(b))
 }
 
-func appendChildJSON(pool *[]byte, children []string) (uint32, uint32) {
-	if children == nil {
+func appendChildRawJSON(pool *[]byte, hasChildren bool, chJSON []byte) (uint32, uint32) {
+	if !hasChildren {
 		return 0, nullChild
 	}
 	off := uint32(len(*pool))
-	*pool = append(*pool, '[')
-	for i, c := range children {
-		if i > 0 {
-			*pool = append(*pool, ',')
-		}
-		*pool = appendJSONString(*pool, c)
-	}
-	*pool = append(*pool, ']')
-	return off, uint32(len(*pool)) - off
+	*pool = append(*pool, chJSON...)
+	return off, uint32(len(chJSON))
 }
 
 func (s *docScanner) peekNodeID() []byte {
@@ -321,16 +348,16 @@ func (s *docScanner) switchToStructural() {
 	}
 }
 
-func (s *docScanner) trySkipSubtree(parent uint32, parentID string, depth int) (string, uint16, bool, error) {
+func (s *docScanner) trySkipSubtree(parent uint32, parentID []byte, depth int) ([]byte, uint16, bool, error) {
 	if s.mode != 3 || (s.js.file == nil && !s.js.eof) || (s.baseFile == nil && s.baseMmap == nil) {
-		return "", 0, false, nil
+		return nil, 0, false, nil
 	}
 	// If the file appears globally reformatted (many consecutive byte-skip misses
 	// accompanied by format-only offset reuses), throttle subtree memcmp probes
 	// to avoid wasted hash lookups and byte compares on every leaf node.
 	if s.skipFails >= 64 && s.formatOffsetCt >= 16 && (s.skipFails&1023) != 0 {
 		s.skipFails++
-		return "", 0, false, nil
+		return nil, 0, false, nil
 	}
 
 	curOff := s.js.absOff()
@@ -356,7 +383,7 @@ func (s *docScanner) trySkipSubtree(parent uint32, parentID string, depth int) (
 	}
 	if bp == nil {
 		s.skipFails++
-		return "", 0, false, nil
+		return nil, 0, false, nil
 	}
 	s.skipFails = 0
 
@@ -365,34 +392,34 @@ func (s *docScanner) trySkipSubtree(parent uint32, parentID string, depth int) (
 	newEnd := s.count + subSize
 	shift := curOff - bp.Start
 	if err := s.js.skipAhead(bp.Stop - bp.Start); err != nil {
-		return "", 0, false, err
+		return nil, 0, false, err
 	}
 	s.count = newEnd
 	s.expectedPos = bp.EndPos + 1
 	for p := bp.Pos; p <= bp.EndPos; p++ {
 		s.baseSeen[p] = true
 	}
-	bpID := s.baseIdx.IDStr(bp)
+	bpIDBytes := s.baseIdx.IDBytes(bp)
 	if parent == 1 {
-		s.pages = append(s.pages, pageInfo{ID: bpID, Name: s.baseIdx.NameStr(bp), Nodes: subSize})
+		s.pages = append(s.pages, pageInfo{ID: string(bpIDBytes), Name: s.baseIdx.NameStr(bp), Nodes: subSize})
 	}
 	if !s.structural && (newPos != bp.Pos || newEnd != bp.EndPos || parent != bp.Parent) {
 		s.switchToStructural()
 	}
-	var baseParentID string
+	var baseParentIDBytes []byte
 	if bp.Parent != 0 {
-		baseParentID = s.baseIdx.IDStr(&s.baseIdx.Nodes[bp.Parent-1])
+		baseParentIDBytes = s.baseIdx.IDBytes(&s.baseIdx.Nodes[bp.Parent-1])
 	}
-	if parent != 0 && parentID == "" {
+	if parent != 0 && len(parentID) == 0 {
 		s.deferredParents = append(s.deferredParents, deferredParentCheck{
 			parentPos:    parent,
-			childID:      bpID,
+			childID:      string(bpIDBytes),
 			childPos:     newPos,
 			basePos:      bp.Pos,
-			baseParentID: baseParentID,
+			baseParentID: string(baseParentIDBytes),
 		})
-	} else if parentID != baseParentID {
-		s.changesBase = append(s.changesBase, ChangeBaseRec{ID: bpID, Pos: newPos, BasePos: bp.Pos, Moved: true})
+	} else if !bytes.Equal(parentID, baseParentIDBytes) {
+		s.changesBase = append(s.changesBase, ChangeBaseRec{ID: string(bpIDBytes), Pos: newPos, BasePos: bp.Pos, Moved: true})
 	}
 	if s.structural {
 		s.spans = append(s.spans, SpanRec{Pos: newPos, EndPos: newEnd, BasePos: bp.Pos, BaseEnd: bp.EndPos, Shift: shift, RootParent: parent})
@@ -401,10 +428,10 @@ func (s *docScanner) trySkipSubtree(parent uint32, parentID string, depth int) (
 			s.shiftsArr[p] = shift
 		}
 	}
-	return bpID, bp.SubtreeDepth, true, nil
+	return bpIDBytes, bp.SubtreeDepth, true, nil
 }
 
-func (s *docScanner) resolveDeferredParents(parentPos uint32, parentID string) {
+func (s *docScanner) resolveDeferredParents(parentPos uint32, parentID []byte) {
 	if len(s.deferredParents) == 0 {
 		return
 	}
@@ -414,7 +441,7 @@ func (s *docScanner) resolveDeferredParents(parentPos uint32, parentID string) {
 			keep = append(keep, dp)
 			continue
 		}
-		if parentID != dp.baseParentID {
+		if len(parentID) != len(dp.baseParentID) || string(parentID) != dp.baseParentID {
 			if dp.alreadyChanged {
 				// Mark existing ChangeBaseRec entry as moved if present.
 				found := false
@@ -455,7 +482,7 @@ type parPageOut struct {
 	err      error
 }
 
-func (s *docScanner) scanPagesParallel(docPos uint32) ([]string, uint16, error) {
+func (s *docScanner) scanPagesParallel(docPos uint32) ([]byte, uint16, error) {
 	jobs := make(chan parPageJob, 2)
 	results := make(chan parPageOut, 4)
 
@@ -480,10 +507,17 @@ func (s *docScanner) scanPagesParallel(docPos uint32) ([]string, uint16, error) 
 				ws.js = newJSONSliceStream(job.raw, job.baseOff)
 				ws.count = 0
 				ws.pages = ws.pages[:0]
-				ws.fullIdx = &BinaryIndex{HashLen: s.hashLen}
+				estNodes := len(job.raw)/580 + 32
+				ws.fullIdx = &BinaryIndex{
+					HashLen:  s.hashLen,
+					Nodes:    make([]NodeRec, 0, estNodes),
+					Hashes:   make([]byte, 0, estNodes*s.hashLen),
+					Strings:  make([]byte, 0, estNodes*16),
+					Children: make([]byte, 0, estNodes*8),
+				}
 				clear(ws.kindMap)
 				clear(ws.namePool)
-				rid, rdepth, err := ws.scanNode(0, "", 1)
+				ridBytes, rdepth, err := ws.scanNode(0, nil, 1)
 				var rname string
 				if err == nil && len(ws.fullIdx.Nodes) > 0 {
 					rootRec := &ws.fullIdx.Nodes[len(ws.fullIdx.Nodes)-1]
@@ -496,7 +530,7 @@ func (s *docScanner) scanPagesParallel(docPos uint32) ([]string, uint16, error) 
 					kinds:    ws.fullIdx.Kinds,
 					strings:  ws.fullIdx.Strings,
 					children: ws.fullIdx.Children,
-					rootID:   rid,
+					rootID:   string(ridBytes),
 					rootName: rname,
 					maxDepth: rdepth,
 					err:      err,
@@ -549,16 +583,50 @@ func (s *docScanner) scanPagesParallel(docPos uint32) ([]string, uint16, error) 
 		return nil, 0, prodErr
 	}
 	sort.Slice(collected, func(i, j int) bool { return collected[i].idx < collected[j].idx })
-	var childIDs []string
-	var maxD uint16
+
+	// Pre-allocate exact merged capacities once to avoid repeated growslice memmoves.
+	totalNodes, totalStr, totalCh, totalHash := 1, 64, 64, s.hashLen
 	for _, po := range collected {
 		if po.err != nil {
 			return nil, 0, po.err
 		}
+		totalNodes += len(po.nodes)
+		totalStr += len(po.strings)
+		totalCh += len(po.children)
+		totalHash += len(po.hashes)
+	}
+	if cap(s.fullIdx.Nodes) < len(s.fullIdx.Nodes)+totalNodes {
+		nb := make([]NodeRec, len(s.fullIdx.Nodes), len(s.fullIdx.Nodes)+totalNodes)
+		copy(nb, s.fullIdx.Nodes)
+		s.fullIdx.Nodes = nb
+	}
+	if cap(s.fullIdx.Hashes) < len(s.fullIdx.Hashes)+totalHash {
+		nb := make([]byte, len(s.fullIdx.Hashes), len(s.fullIdx.Hashes)+totalHash)
+		copy(nb, s.fullIdx.Hashes)
+		s.fullIdx.Hashes = nb
+	}
+	if cap(s.fullIdx.Strings) < len(s.fullIdx.Strings)+totalStr {
+		nb := make([]byte, len(s.fullIdx.Strings), len(s.fullIdx.Strings)+totalStr)
+		copy(nb, s.fullIdx.Strings)
+		s.fullIdx.Strings = nb
+	}
+	if cap(s.fullIdx.Children) < len(s.fullIdx.Children)+totalCh {
+		nb := make([]byte, len(s.fullIdx.Children), len(s.fullIdx.Children)+totalCh)
+		copy(nb, s.fullIdx.Children)
+		s.fullIdx.Children = nb
+	}
+
+	chJSON := make([]byte, 0, len(collected)*12+2)
+	chJSON = append(chJSON, '[')
+	var maxD uint16
+	for pi, po := range collected {
 		if po.maxDepth+1 > maxD {
 			maxD = po.maxDepth + 1
 		}
-		childIDs = append(childIDs, po.rootID)
+		if pi > 0 {
+			chJSON = append(chJSON, ',')
+		}
+		chJSON = appendJSONString(chJSON, po.rootID)
 		kindRemap := make([]uint16, len(po.kinds))
 		for ki, ks := range po.kinds {
 			kindRemap[ki] = internKindIdx(&s.fullIdx.Kinds, s.kindMap, ks)
@@ -589,28 +657,33 @@ func (s *docScanner) scanPagesParallel(docPos uint32) ([]string, uint16, error) 
 		nNodes := uint32(len(po.nodes))
 		s.count += nNodes
 		s.pages = append(s.pages, pageInfo{ID: po.rootID, Name: po.rootName, Nodes: nNodes})
+		collected[pi] = parPageOut{}
 	}
-	return childIDs, maxD, nil
+	chJSON = append(chJSON, ']')
+	return chJSON, maxD, nil
 }
 
-func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string, uint16, error) {
+func (s *docScanner) scanNode(parent uint32, parentID []byte, depth int) ([]byte, uint16, error) {
 	if depth > 512 {
-		return "", 0, errors.New("tree too deep")
+		return nil, 0, errors.New("tree too deep")
+	}
+	if s.js.evictMmap && (s.count&1023) == 0 {
+		s.js.maybeEvictMmap()
 	}
 	if s.js.pos >= s.js.end || s.js.buf[s.js.pos] <= ' ' {
 		if err := s.js.skipWS(); err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
 	}
 	if s.js.buf[s.js.pos] != '{' {
-		return "", 0, fmt.Errorf("expected { at %d", s.js.absOff())
+		return nil, 0, fmt.Errorf("expected { at %d", s.js.absOff())
 	}
 
 	if s.mode == 3 && depth > 0 {
-		if id, subD, skipped, err := s.trySkipSubtree(parent, parentID, depth); err != nil {
-			return "", 0, err
+		if idB, subD, skipped, err := s.trySkipSubtree(parent, parentID, depth); err != nil {
+			return nil, 0, err
 		} else if skipped {
-			return id, subD, nil
+			return idB, subD, nil
 		}
 	}
 
@@ -623,11 +696,13 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 	}
 
 	var left, right int64
-	var id, name, kind string
-	var children []string
+	var idBytes, nameBytes, kindBytes []byte
+	hasChildren := false
+	var chJSON []byte
 	var maxChildDepth uint16
 	hadDeferredChildren := false
 
+	s.ensureDepthBufs(depth)
 	h := s.getHasher(depth)
 	h.Reset()
 	ds := s.getNodeDup(depth)
@@ -635,85 +710,109 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 
 	c, err := s.js.peekByte()
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	if c != '}' {
 		for {
-			kBytes, err := s.js.readStringDecoded(s.keyBuf)
+			kBytes, kBorrowed, err := s.js.readStringSlice(s.keyBuf)
 			if err != nil {
-				return "", 0, err
+				return nil, 0, err
 			}
-			s.keyBuf = kBytes
-			if !ds.InsertBytes(kBytes) {
-				return "", 0, errors.New("duplicate key")
+			if !kBorrowed {
+				s.keyBuf = kBytes
 			}
-			if err := s.js.expectByte(':'); err != nil {
-				return "", 0, err
+			var k0, k1 uint64
+			if s.useSHA {
+				if kBorrowed {
+					if !ds.InsertSlice(kBytes) {
+						return nil, 0, errors.New("duplicate key")
+					}
+				} else if !ds.InsertBytes(kBytes) {
+					return nil, 0, errors.New("duplicate key")
+				}
+			} else {
+				k0, k1 = wyHash128Bytes(kBytes)
+				if kBorrowed {
+					if !ds.InsertSliceHashed(kBytes, k0) {
+						return nil, 0, errors.New("duplicate key")
+					}
+				} else if !ds.InsertBytesHashed(kBytes, k0) {
+					return nil, 0, errors.New("duplicate key")
+				}
+			}
+			if s.js.pos < s.js.end && s.js.buf[s.js.pos] == ':' {
+				s.js.pos++
+			} else if err := s.js.expectByte(':'); err != nil {
+				return nil, 0, err
 			}
 			if s.useSHA {
 				h.BeginField(kBytes)
 			}
 			if len(kBytes) == 8 && string(kBytes) == "children" {
 				if err := s.js.expectByte('['); err != nil {
-					return "", 0, err
+					return nil, 0, err
 				}
 				left = s.js.absOff()
-				children = []string{}
+				hasChildren = true
 				cc, err := s.js.peekByte()
 				if err != nil {
-					return "", 0, err
+					return nil, 0, err
 				}
-				if cc != ']' {
-					if s.parPages && depth == 0 && s.mode == 2 {
-						children, maxChildDepth, err = s.scanPagesParallel(pos)
-						if err != nil {
-							return "", 0, err
-						}
-					} else {
-						if s.mode == 3 && id == "" {
-							hadDeferredChildren = true
-						}
-						for {
-							childID, childDepth, err := s.scanNode(pos, id, depth+1)
-							if err != nil {
-								return "", 0, err
-							}
-							if childDepth+1 > maxChildDepth {
-								maxChildDepth = childDepth + 1
-							}
-							children = append(children, childID)
-							nc, err := s.js.peekByte()
-							if err != nil {
-								return "", 0, err
-							}
-							if nc == ',' {
-								s.js.pos++
-								continue
-							}
-							if nc == ']' {
-								break
-							}
-							return "", 0, errors.New("expected , or ]")
-						}
+				if cc == ']' {
+					cbuf := s.childJSONBufs[depth][:0]
+					cbuf = append(cbuf, '[', ']')
+					s.childJSONBufs[depth] = cbuf
+					chJSON = cbuf
+				} else if s.parPages && depth == 0 && s.mode == 2 {
+					chJSON, maxChildDepth, err = s.scanPagesParallel(pos)
+					if err != nil {
+						return nil, 0, err
 					}
+				} else {
+					if s.mode == 3 && len(idBytes) == 0 {
+						hadDeferredChildren = true
+					}
+					cbuf := s.childJSONBufs[depth][:0]
+					cbuf = append(cbuf, '[')
+					firstChild := true
+					for {
+						childID, childDepth, err := s.scanNode(pos, idBytes, depth+1)
+						if err != nil {
+							return nil, 0, err
+						}
+						if childDepth+1 > maxChildDepth {
+							maxChildDepth = childDepth + 1
+						}
+						if !firstChild {
+							cbuf = append(cbuf, ',')
+						}
+						firstChild = false
+						cbuf = appendJSONStringBytes(cbuf, childID)
+						nc, err := s.js.peekByte()
+						if err != nil {
+							return nil, 0, err
+						}
+						if nc == ',' {
+							s.js.pos++
+							continue
+						}
+						if nc == ']' {
+							break
+						}
+						return nil, 0, errors.New("expected , or ]")
+					}
+					cbuf = append(cbuf, ']')
+					s.childJSONBufs[depth] = cbuf
+					chJSON = cbuf
 				}
 				right = s.js.absOff()
 				s.js.pos++
-				var cbuf []byte
-				cbuf = append(cbuf, '[')
-				for i, cid := range children {
-					if i > 0 {
-						cbuf = append(cbuf, ',')
-					}
-					cbuf = appendJSONString(cbuf, cid)
-				}
-				cbuf = append(cbuf, ']')
 				if s.useSHA {
-					h.Write(cbuf)
+					h.Write(chJSON)
 					h.EndField()
 				} else {
-					v0, v1 := wyHash128Bytes(cbuf)
-					h.AddFieldHash(childrenKeyBytes, v0^tagArr0, v1^tagArr1)
+					v0, v1 := wyHash128Bytes(chJSON)
+					h.AddFieldHashHashed(k0, k1, v0^tagArr0, v1^tagArr1)
 				}
 			} else {
 				kTag := 0
@@ -733,83 +832,108 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 						capPtr = &s.valBuf
 					}
 					if err := s.js.scanRawValue(h, capPtr, s.valDups); err != nil {
-						return "", 0, err
+						return nil, 0, err
 					}
 					if kTag != 0 {
-						var dst *string
+						var sv string
+						if err := parseRawString(s.valBuf, &sv); err != nil {
+							return nil, 0, err
+						}
 						switch kTag {
 						case 1:
-							dst = &id
+							s.idBufs[depth] = append(s.idBufs[depth][:0], sv...)
+							idBytes = s.idBufs[depth]
 						case 2:
-							dst = &name
+							s.nameBufs[depth] = append(s.nameBufs[depth][:0], sv...)
+							nameBytes = s.nameBufs[depth]
 						case 3:
-							dst = &kind
-						}
-						if err := parseRawString(s.valBuf, dst); err != nil {
-							return "", 0, err
+							s.kindBufs[depth] = append(s.kindBufs[depth][:0], sv...)
+							kindBytes = s.kindBufs[depth]
 						}
 					}
 					h.EndField()
 				} else if kTag != 0 {
+					if s.js.pos < s.js.end && s.js.buf[s.js.pos] == ' ' {
+						s.js.pos++
+					}
 					vc, err := s.js.peekByte()
 					if err != nil {
-						return "", 0, err
+						return nil, 0, err
 					}
 					if vc == 'n' {
 						if err := s.js.skipLitFast("null"); err != nil {
-							return "", 0, err
+							return nil, 0, err
 						}
-						h.AddFieldHash(kBytes, litNull0, litNull1)
+						h.AddFieldHashHashed(k0, k1, litNull0, litNull1)
 					} else if vc == '"' {
-						dec, err := s.js.readStringDecoded(s.valBuf[:0])
+						vBytes, vBorrowed, err := s.js.readStringSlice(s.valBuf[:0])
 						if err != nil {
-							return "", 0, err
+							return nil, 0, err
 						}
-						s.valBuf = dec
-						v0, v1 := wyHash128Bytes(dec)
-						h.AddFieldHash(kBytes, v0^tagStr0, v1^tagStr1)
-						sv := string(dec)
+						if !vBorrowed {
+							s.valBuf = vBytes
+						}
+						v0, v1 := wyHash128Bytes(vBytes)
+						h.AddFieldHashHashed(k0, k1, v0^tagStr0, v1^tagStr1)
 						switch kTag {
 						case 1:
-							id = sv
+							if vBorrowed {
+								idBytes = vBytes
+							} else {
+								s.idBufs[depth] = append(s.idBufs[depth][:0], vBytes...)
+								idBytes = s.idBufs[depth]
+							}
 						case 2:
-							name = sv
+							if vBorrowed {
+								nameBytes = vBytes
+							} else {
+								s.nameBufs[depth] = append(s.nameBufs[depth][:0], vBytes...)
+								nameBytes = s.nameBufs[depth]
+							}
 						case 3:
-							kind = sv
+							if vBorrowed {
+								kindBytes = vBytes
+							} else {
+								s.kindBufs[depth] = append(s.kindBufs[depth][:0], vBytes...)
+								kindBytes = s.kindBufs[depth]
+							}
 						}
 					} else {
-						return "", 0, fmt.Errorf("expected string for node metadata at %d", s.js.absOff())
+						return nil, 0, fmt.Errorf("expected string for node metadata at %d", s.js.absOff())
 					}
 				} else {
 					v0, v1, err := s.js.hashNormalizedValue(s.valDups, 0, &s.valBuf)
 					if err != nil {
-						return "", 0, err
+						return nil, 0, err
 					}
-					h.AddFieldHash(kBytes, v0, v1)
+					h.AddFieldHashHashed(k0, k1, v0, v1)
 				}
 			}
 			nc, err := s.js.peekByte()
 			if err != nil {
-				return "", 0, err
+				return nil, 0, err
 			}
 			if nc == ',' {
 				s.js.pos++
+				if s.js.pos < s.js.end && s.js.buf[s.js.pos] == ' ' {
+					s.js.pos++
+				}
 				continue
 			}
 			if nc == '}' {
 				break
 			}
-			return "", 0, fmt.Errorf("expected , or } at %d", s.js.absOff())
+			return nil, 0, fmt.Errorf("expected , or } at %d", s.js.absOff())
 		}
 	}
 	s.js.pos++
 	end := s.js.absOff()
 
-	if id == "" || kind == "" || (depth == 0 && kind != "DOCUMENT") {
-		return "", 0, errors.New("invalid node")
+	if len(idBytes) == 0 || len(kindBytes) == 0 || (depth == 0 && string(kindBytes) != "DOCUMENT") {
+		return nil, 0, errors.New("invalid node")
 	}
 	if hadDeferredChildren {
-		s.resolveDeferredParents(pos, id)
+		s.resolveDeferredParents(pos, idBytes)
 	}
 	if left == 0 {
 		left = end
@@ -819,7 +943,7 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 	sum := h.Sum(s.hashBuf[:0])
 
 	if parent == 1 {
-		s.pages = append(s.pages, pageInfo{ID: id, Name: name, Nodes: last - pos + 1})
+		s.pages = append(s.pages, pageInfo{ID: string(idBytes), Name: string(nameBytes), Nodes: last - pos + 1})
 	}
 
 	switch s.mode {
@@ -830,13 +954,13 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		b = append(b, ',')
 		b = strconv.AppendUint(b, uint64(last), 10)
 		b = append(b, ',')
-		b = appendJSONString(b, id)
+		b = appendJSONStringBytes(b, idBytes)
 		b = append(b, ',')
 		b = strconv.AppendUint(b, uint64(parent), 10)
 		b = append(b, ',')
-		b = appendJSONString(b, name)
+		b = appendJSONStringBytes(b, nameBytes)
 		b = append(b, ',')
-		b = appendJSONString(b, kind)
+		b = appendJSONStringBytes(b, kindBytes)
 		b = append(b, ',', '"')
 		var hexBuf [64]byte
 		hn := hex.Encode(hexBuf[:], sum)
@@ -850,38 +974,23 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		b = append(b, ',')
 		b = strconv.AppendInt(b, end, 10)
 		b = append(b, ',')
-		if children == nil {
+		if !hasChildren {
 			b = append(b, "null"...)
 		} else {
-			b = append(b, '[')
-			for i, cid := range children {
-				if i > 0 {
-					b = append(b, ',')
-				}
-				b = appendJSONString(b, cid)
-			}
-			b = append(b, ']')
+			b = append(b, chJSON...)
 		}
 		b = append(b, ']', '\n')
 		s.outBuf = b
 		if _, err := s.bw.Write(b); err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
 
 	case 1:
-		var chBytes []byte
 		hasCh := uint8(0)
-		if children != nil {
+		var chBytes []byte
+		if hasChildren {
 			hasCh = 1
-			chBytes = make([]byte, 0, len(children)*8+2)
-			chBytes = append(chBytes, '[')
-			for i, cid := range children {
-				if i > 0 {
-					chBytes = append(chBytes, ',')
-				}
-				chBytes = appendJSONString(chBytes, cid)
-			}
-			chBytes = append(chBytes, ']')
+			chBytes = chJSON
 		}
 		var hdr [64]byte
 		hdr[0] = 1
@@ -894,24 +1003,24 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		binary.LittleEndian.PutUint64(hdr[24:32], uint64(left))
 		binary.LittleEndian.PutUint64(hdr[32:40], uint64(right))
 		binary.LittleEndian.PutUint64(hdr[40:48], uint64(end))
-		binary.LittleEndian.PutUint32(hdr[48:52], uint32(len(id)))
-		binary.LittleEndian.PutUint32(hdr[52:56], uint32(len(name)))
-		binary.LittleEndian.PutUint32(hdr[56:60], uint32(len(kind)))
+		binary.LittleEndian.PutUint32(hdr[48:52], uint32(len(idBytes)))
+		binary.LittleEndian.PutUint32(hdr[52:56], uint32(len(nameBytes)))
+		binary.LittleEndian.PutUint32(hdr[56:60], uint32(len(kindBytes)))
 		binary.LittleEndian.PutUint32(hdr[60:64], uint32(len(chBytes)))
 		s.bw.Write(hdr[:64])
 		s.bw.Write(sum)
-		s.bw.WriteString(id)
-		s.bw.WriteString(name)
-		s.bw.WriteString(kind)
+		s.bw.Write(idBytes)
+		s.bw.Write(nameBytes)
+		s.bw.Write(kindBytes)
 		if len(chBytes) > 0 {
 			s.bw.Write(chBytes)
 		}
 
 	case 2:
-		idOff, idLen := appendStr(&s.fullIdx.Strings, id)
-		nmOff, nmLen := internName(&s.fullIdx.Strings, s.namePool, name)
-		kdIdx := internKindIdx(&s.fullIdx.Kinds, s.kindMap, kind)
-		chOff, chLen := appendChildJSON(&s.fullIdx.Children, children)
+		idOff, idLen := appendBytes(&s.fullIdx.Strings, idBytes)
+		nmOff, nmLen := internNameBytes(&s.fullIdx.Strings, s.namePool, nameBytes)
+		kdIdx := internKindIdxBytes(&s.fullIdx.Kinds, s.kindMap, kindBytes)
+		chOff, chLen := appendChildRawJSON(&s.fullIdx.Children, hasChildren, chJSON)
 		rec := NodeRec{
 			Pos: pos, EndPos: last, Parent: parent,
 			IDOff: idOff, IDLen: idLen, NameOff: nmOff, NameLen: nmLen,
@@ -925,12 +1034,12 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		var prior *NodeRec
 		if !s.structural && int(pos) <= len(s.baseIdx.Nodes) {
 			cand := &s.baseIdx.Nodes[pos-1]
-			if int(cand.IDLen) == len(id) && string(s.baseIdx.Strings[cand.IDOff:cand.IDOff+cand.IDLen]) == id {
+			if bytes.Equal(s.baseIdx.IDBytes(cand), idBytes) {
 				prior = cand
 			}
 		}
 		if prior == nil {
-			prior = s.baseIdx.LookupID(id)
+			prior = s.baseIdx.LookupIDBytes(idBytes)
 		}
 		var shift int64
 		if prior != nil {
@@ -940,9 +1049,9 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		if !s.structural && (prior == nil || prior.Pos != pos || prior.EndPos != last || prior.Parent != parent) {
 			s.switchToStructural()
 		}
-		var baseParentID string
+		var baseParentIDBytes []byte
 		if prior != nil && prior.Parent != 0 {
-			baseParentID = s.baseIdx.IDStr(&s.baseIdx.Nodes[prior.Parent-1])
+			baseParentIDBytes = s.baseIdx.IDBytes(&s.baseIdx.Nodes[prior.Parent-1])
 		}
 		hashSame := prior != nil && bytes.Equal(sum[:s.hashLen], s.baseIdx.HashAt(int(prior.Pos-1)))
 		offsetsSame := prior != nil && left == prior.PrefixEnd+shift && right == prior.SuffixStart+shift && end == prior.Stop+shift
@@ -950,10 +1059,10 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		parentMoved := false
 		deferParent := false
 		if prior != nil {
-			if parent != 0 && parentID == "" {
+			if parent != 0 && len(parentID) == 0 {
 				deferParent = true
 			} else {
-				parentMoved = parentID != baseParentID
+				parentMoved = !bytes.Equal(parentID, baseParentIDBytes)
 			}
 		}
 		if prior == nil || !hashSame || parentMoved {
@@ -961,15 +1070,15 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 			if prior != nil {
 				bpos = prior.Pos
 			}
-			s.changesBase = append(s.changesBase, ChangeBaseRec{ID: id, Pos: pos, BasePos: bpos, Moved: parentMoved})
+			s.changesBase = append(s.changesBase, ChangeBaseRec{ID: string(idBytes), Pos: pos, BasePos: bpos, Moved: parentMoved})
 		}
 		if deferParent {
 			s.deferredParents = append(s.deferredParents, deferredParentCheck{
 				parentPos:      parent,
-				childID:        id,
+				childID:        string(idBytes),
 				childPos:       pos,
 				basePos:        prior.Pos,
-				baseParentID:   baseParentID,
+				baseParentID:   string(baseParentIDBytes),
 				alreadyChanged: !hashSame,
 			})
 		}
@@ -978,12 +1087,17 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 			if !s.structural {
 				s.shiftsArr[pos] = shift
 				if !offsetsSame {
+					if s.formatOffsetCt == 16 && cap(s.offsets) < len(s.baseIdx.Nodes) {
+						nb := make([]OffsetRec, len(s.offsets), len(s.baseIdx.Nodes))
+						copy(nb, s.offsets)
+						s.offsets = nb
+					}
 					s.offsets = append(s.offsets, OffsetRec{
 						Pos: pos, Start: start, PrefixEnd: left, SuffixStart: right, Stop: end,
 					})
 					s.formatOffsetCt++
 				}
-				return id, maxChildDepth, nil
+				return idBytes, maxChildDepth, nil
 			}
 			if last-pos == prior.EndPos-prior.Pos {
 				s.spans = append(s.spans, SpanRec{
@@ -991,12 +1105,17 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 					Shift: shift, RootParent: parent,
 				})
 				if !offsetsSame {
+					if s.formatOffsetCt == 16 && cap(s.offsets) < len(s.baseIdx.Nodes) {
+						nb := make([]OffsetRec, len(s.offsets), len(s.baseIdx.Nodes))
+						copy(nb, s.offsets)
+						s.offsets = nb
+					}
 					s.offsets = append(s.offsets, OffsetRec{
 						Pos: pos, Start: start, PrefixEnd: left, SuffixStart: right, Stop: end,
 					})
 					s.formatOffsetCt++
 				}
-				return id, maxChildDepth, nil
+				return idBytes, maxChildDepth, nil
 			}
 		}
 
@@ -1005,12 +1124,12 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		}
 		s.overridesCt++
 		if s.maxOvLimit > 0 && s.overridesCt > s.maxOvLimit {
-			return "", 0, errNewBase
+			return nil, 0, errNewBase
 		}
-		idOff, idLen := appendStr(&s.ovStrings, id)
-		nmOff, nmLen := internName(&s.ovStrings, s.ovNamePool, name)
-		kdIdx := internKindIdx(&s.ovKinds, s.ovKindMap, kind)
-		chOff, chLen := appendChildJSON(&s.ovChildren, children)
+		idOff, idLen := appendBytes(&s.ovStrings, idBytes)
+		nmOff, nmLen := internNameBytes(&s.ovStrings, s.ovNamePool, nameBytes)
+		kdIdx := internKindIdxBytes(&s.ovKinds, s.ovKindMap, kindBytes)
+		chOff, chLen := appendChildRawJSON(&s.ovChildren, hasChildren, chJSON)
 		rec := NodeRec{
 			Pos: pos, EndPos: last, Parent: parent,
 			IDOff: idOff, IDLen: idLen, NameOff: nmOff, NameLen: nmLen,
@@ -1021,7 +1140,7 @@ func (s *docScanner) scanNode(parent uint32, parentID string, depth int) (string
 		s.ovHashes = append(s.ovHashes, sum[:s.hashLen]...)
 	}
 
-	return id, maxChildDepth, nil
+	return idBytes, maxChildDepth, nil
 }
 
 func (s *docScanner) scanDocument() (map[string]string, error) {
@@ -1055,7 +1174,7 @@ func (s *docScanner) scanDocument() (map[string]string, error) {
 				if s.count != 0 {
 					return nil, errors.New("duplicate document")
 				}
-				if _, _, err := s.scanNode(0, "", 0); err != nil {
+				if _, _, err := s.scanNode(0, nil, 0); err != nil {
 					return nil, err
 				}
 			case "version", "lastModified":
@@ -1254,12 +1373,17 @@ func execIndex(p indexParams) (map[string]any, int, error) {
 		sc.hashLen = baseIdx.HashLen
 		sc.mode = 3
 		sc.baseIdx = baseIdx
+		if rm.data != nil && len(rm.data) > 48<<20 {
+			js.evictMmap = true
+		}
 		if bm != nil {
 			sc.baseFile = bm.f
 			sc.baseMmap = bm.data
 		}
-		sc.cmpBufA = make([]byte, 64<<10)
-		sc.cmpBufB = make([]byte, 64<<10)
+		if sc.baseMmap == nil || !js.eof {
+			sc.cmpBufA = make([]byte, 64<<10)
+			sc.cmpBufB = make([]byte, 64<<10)
+		}
 		sc.expectedPos = 1
 		sc.ovKindMap = make(map[string]uint16, 32)
 		sc.ovNamePool = make(map[string]strLoc, 64)
@@ -1360,14 +1484,24 @@ func execIndex(p indexParams) (map[string]any, int, error) {
 		if p.OutIdx != "" {
 			globalCache.PutBase(p.OutIdx, sc.fullIdx)
 		}
-		return map[string]any{
+		resMap := map[string]any{
 			"version":      meta["version"],
 			"lastModified": meta["lastModified"],
 			"indexMode":    "full",
 			"reusedNodes":  0,
 			"nodes":        sc.count,
 			"pages":        sc.pages,
-		}, 0, nil
+		}
+		largeFull := len(sc.fullIdx.Nodes) >= 10000
+		sc.fullIdx = nil
+		sc.kindMap = nil
+		sc.namePool = nil
+		nodes = nil
+		oldHashes = nil
+		if largeFull {
+			runtime.GC()
+		}
+		return resMap, 0, nil
 	}
 
 	// Delta finalization

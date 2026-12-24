@@ -1084,27 +1084,9 @@ type diffParams struct {
 }
 
 func execDiff(p diffParams) (map[string]any, int, error) {
-	shared := sameFile(filepath.Join(p.DirA, "index.idx"), filepath.Join(p.DirB, "index.idx"))
-	va, err := OpenVersionViewCached(p.DirA)
+	va, vb, shared, err := OpenVersionPairCached(p.DirA, p.DirB)
 	if err != nil {
 		return nil, 1, err
-	}
-	var vb *VersionView
-	if shared {
-		var deltaB *DeltaIndex
-		dpath := filepath.Join(p.DirB, "delta.idx")
-		if _, err := os.Stat(dpath); err == nil {
-			deltaB, err = globalCache.GetDelta(dpath)
-			if err != nil {
-				return nil, 1, err
-			}
-		}
-		vb = &VersionView{Base: va.Base, Delta: deltaB}
-	} else {
-		vb, err = OpenVersionViewCached(p.DirB)
-		if err != nil {
-			return nil, 1, err
-		}
 	}
 
 	for _, id := range p.IDs {

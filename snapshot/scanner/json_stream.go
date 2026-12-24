@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +17,10 @@ type mmapFile struct {
 	data []byte
 }
 
-const maxMmapBytes = 40 << 20
+const (
+	maxMmapBytes  = 128 << 20
+	mmapEvictStep = 8 << 20
+)
 
 func openMmap(path string) (*mmapFile, error) {
 	f, err := os.Open(path)
@@ -63,19 +67,55 @@ type jsonStream struct {
 	end     int
 	baseOff int64
 	eof     bool
+	// Optional periodic page eviction for large read-only file-backed mmaps.
+	evictMmap bool
+	evictPos  int
 	// Raw range flushing hooks during scanRawValue or streaming number hashing
 	rawMark int // -1 if not capturing raw slice
 	rawH    *nodeHasher
 	rawW    *wy128
 	rawCap  *[]byte
+	// Reusable scratch buffers to prevent stack-escape heap allocations in recursive calls.
+	decKeyBuf []byte
+	numBuf    []byte
 }
 
 func newJSONStream(r io.Reader, f *os.File) *jsonStream {
-	return &jsonStream{r: r, file: f, buf: make([]byte, 512<<10), rawMark: -1}
+	return &jsonStream{
+		r:         r,
+		file:      f,
+		buf:       make([]byte, 512<<10),
+		rawMark:   -1,
+		decKeyBuf: make([]byte, 0, 64),
+		numBuf:    make([]byte, 0, 64),
+	}
 }
 
 func newJSONSliceStream(data []byte, baseOff int64) *jsonStream {
-	return &jsonStream{buf: data, pos: 0, end: len(data), baseOff: baseOff, eof: true, rawMark: -1}
+	return &jsonStream{
+		buf:       data,
+		pos:       0,
+		end:       len(data),
+		baseOff:   baseOff,
+		eof:       true,
+		rawMark:   -1,
+		decKeyBuf: make([]byte, 0, 64),
+		numBuf:    make([]byte, 0, 64),
+	}
+}
+
+// maybeEvictMmap releases already-scanned read-only mmap pages back to the OS
+// every mmapEvictStep bytes so scanning large formatted files stays within strict memory limits.
+func (j *jsonStream) maybeEvictMmap() {
+	if !j.evictMmap || j.pos-j.evictPos < mmapEvictStep {
+		return
+	}
+	// Keep 4 MiB trailing window hot for active parent frames; align down to 4 KiB page boundary.
+	upto := (j.pos - (4 << 20)) &^ 4095
+	if upto > j.evictPos {
+		_ = syscall.Madvise(j.buf[j.evictPos:upto], syscall.MADV_DONTNEED)
+		j.evictPos = upto
+	}
 }
 
 func (j *jsonStream) absOff() int64 { return j.baseOff + int64(j.pos) }
@@ -142,6 +182,8 @@ func (j *jsonStream) ensure(need int) error {
 	return nil
 }
 
+const eightSpaces uint64 = 0x2020202020202020
+
 func (j *jsonStream) skipWS() error {
 	for {
 		p := j.pos
@@ -149,7 +191,20 @@ func (j *jsonStream) skipWS() error {
 		b := j.buf
 		for p < e {
 			c := b[p]
-			if c > ' ' || (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+			if c > ' ' {
+				j.pos = p
+				return nil
+			}
+			if c == ' ' {
+				for p+8 <= e && binary.LittleEndian.Uint64(b[p:]) == eightSpaces {
+					p += 8
+				}
+				for p < e && b[p] == ' ' {
+					p++
+				}
+				continue
+			}
+			if c != '\n' && c != '\r' && c != '\t' {
 				j.pos = p
 				return nil
 			}
@@ -207,6 +262,35 @@ func (j *jsonStream) skipAhead(n int64) error {
 	return errors.New("cannot seek non-file stream")
 }
 
+// readStringSlice returns a zero-copy slice into j.buf when mmap-backed (j.eof)
+// and the string is unescaped ASCII; otherwise decodes into dst.
+// The bool return indicates whether the slice is borrowed from j.buf (safe for InsertSlice).
+func (j *jsonStream) readStringSlice(dst []byte) ([]byte, bool, error) {
+	if j.pos >= j.end || j.buf[j.pos] <= ' ' {
+		if err := j.skipWS(); err != nil {
+			return nil, false, err
+		}
+	}
+	if j.buf[j.pos] != '"' {
+		return nil, false, fmt.Errorf("expected string at %d", j.absOff())
+	}
+	if j.eof {
+		b := j.buf
+		p := j.pos + 1
+		e := j.end
+		start := p
+		for p < e && safeStrChar[b[p]] {
+			p++
+		}
+		if p < e && b[p] == '"' {
+			j.pos = p + 1
+			return b[start:p], true, nil
+		}
+	}
+	dec, err := j.readStringDecoded(dst)
+	return dec, false, err
+}
+
 func (j *jsonStream) readStringDecoded(dst []byte) ([]byte, error) {
 	if j.pos >= j.end || j.buf[j.pos] <= ' ' {
 		if err := j.skipWS(); err != nil {
@@ -222,17 +306,13 @@ func (j *jsonStream) readStringDecoded(dst []byte) ([]byte, error) {
 	p := j.pos
 	e := j.end
 	start := p
-	for p < e {
-		c := b[p]
-		if c == '"' {
-			dst = append(dst[:0], b[start:p]...)
-			j.pos = p + 1
-			return dst, nil
-		}
-		if c == '\\' || c < 0x20 || c >= 0x80 {
-			break
-		}
+	for p < e && safeStrChar[b[p]] {
 		p++
+	}
+	if p < e && b[p] == '"' {
+		dst = append(dst[:0], b[start:p]...)
+		j.pos = p + 1
+		return dst, nil
 	}
 	dst = append(dst[:0], b[start:p]...)
 	j.pos = p
@@ -395,6 +475,9 @@ const (
 // object-key-order-independent 128-bit digest directly without intermediate wy128 buffers,
 // preserving exact in-string bytes (including spaces) and array element ordering.
 func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[]byte) (uint64, uint64, error) {
+	if j.pos < j.end && j.buf[j.pos] == ' ' {
+		j.pos++
+	}
 	if j.pos >= j.end || j.buf[j.pos] <= ' ' {
 		if err := j.skipWS(); err != nil {
 			return 0, 0, err
@@ -440,7 +523,6 @@ func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[
 		ds := &dupStack[depth]
 		ds.Reset()
 		var acc0, acc1, count uint64
-		var decKey [64]byte
 		for {
 			if j.buf[j.pos] != '"' {
 				return 0, 0, errors.New("expected key")
@@ -449,45 +531,37 @@ func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[
 			p := kStart
 			e := j.end
 			b := j.buf
-			simple := true
-			for p < e {
-				ch := b[p]
-				if ch == '"' {
-					break
-				}
-				if ch == '\\' || ch < 0x20 || ch >= 0x80 {
-					simple = false
-					break
-				}
+			for p < e && safeStrChar[b[p]] {
 				p++
 			}
-			var keyBytes []byte
-			if simple && p < e {
-				keyBytes = b[kStart:p]
+			var k0, k1 uint64
+			if p < e && b[p] == '"' {
+				keyBytes := b[kStart:p]
+				k0, k1 = wyHash128Bytes(keyBytes)
 				if j.eof {
-					if !ds.InsertSlice(keyBytes) {
+					if !ds.InsertSliceHashed(keyBytes, k0) {
 						return 0, 0, errors.New("duplicate key")
 					}
-				} else if !ds.InsertBytes(keyBytes) {
+				} else if !ds.InsertBytesHashed(keyBytes, k0) {
 					return 0, 0, errors.New("duplicate key")
 				}
 				j.pos = p + 1
 			} else {
-				kb, err := j.readStringDecoded(decKey[:0])
+				kb, err := j.readStringDecoded(j.decKeyBuf[:0])
 				if err != nil {
 					return 0, 0, err
 				}
-				keyBytes = kb
+				j.decKeyBuf = kb
+				k0, k1 = wyHash128Bytes(kb)
 				if j.eof {
 					cp := append([]byte(nil), kb...)
-					if !ds.InsertSlice(cp) {
+					if !ds.InsertSliceHashed(cp, k0) {
 						return 0, 0, errors.New("duplicate key")
 					}
-				} else if !ds.InsertBytes(kb) {
+				} else if !ds.InsertBytesHashed(kb, k0) {
 					return 0, 0, errors.New("duplicate key")
 				}
 			}
-			k0, k1 := wyHash128Bytes(keyBytes)
 			if j.pos >= j.end || j.buf[j.pos] != ':' {
 				if err := j.expectByte(':'); err != nil {
 					return 0, 0, err
@@ -511,6 +585,9 @@ func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[
 			nc := j.buf[j.pos]
 			if nc == ',' {
 				j.pos++
+				if j.pos < j.end && j.buf[j.pos] == ' ' {
+					j.pos++
+				}
 				if j.pos >= j.end || j.buf[j.pos] <= ' ' {
 					if err := j.skipWS(); err != nil {
 						return 0, 0, err
@@ -593,9 +670,8 @@ func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[
 				h0, h1 := wyHash128Bytes(j.buf[start:j.pos])
 				return h0 ^ tagNum0, h1 ^ tagNum1, nil
 			}
-			var numBuf [64]byte
-			capSlice := numBuf[:0]
-			j.rawCap = &capSlice
+			j.numBuf = j.numBuf[:0]
+			j.rawCap = &j.numBuf
 			j.rawMark = j.pos
 			err := j.skipNumberFast()
 			if err == nil {
@@ -606,7 +682,7 @@ func (j *jsonStream) hashNormalizedValue(dupStack []dupSet, depth int, tmpBuf *[
 			if err != nil {
 				return 0, 0, err
 			}
-			h0, h1 := wyHash128Bytes(capSlice)
+			h0, h1 := wyHash128Bytes(j.numBuf)
 			return h0 ^ tagNum0, h1 ^ tagNum1, nil
 		}
 		return 0, 0, fmt.Errorf("unexpected char %q at %d", c, j.absOff())
@@ -624,6 +700,55 @@ func (j *jsonStream) extractRawObject() ([]byte, int64, error) {
 	startOff := j.absOff()
 	zeroCopy := j.eof
 	startPos := j.pos
+	if zeroCopy {
+		b := j.buf
+		p := j.pos + 1
+		e := j.end
+		depth := 1
+		for p < e {
+			for p < e && !braceOrQuote[b[p]] {
+				p++
+			}
+			if p >= e {
+				break
+			}
+			c := b[p]
+			if c == '"' {
+				p++
+				for p < e {
+					for p < e && safeStrChar[b[p]] {
+						p++
+					}
+					if p >= e {
+						break
+					}
+					sc := b[p]
+					if sc == '"' {
+						p++
+						break
+					}
+					if sc == '\\' {
+						p += 2
+						continue
+					}
+					p++
+				}
+				continue
+			}
+			if c == '{' {
+				depth++
+				p++
+				continue
+			}
+			depth--
+			p++
+			if depth == 0 {
+				j.pos = p
+				return b[startPos:p], startOff, nil
+			}
+		}
+		return nil, 0, errors.New("unterminated object")
+	}
 	var out []byte
 	depth := 0
 	inStr := false
@@ -634,7 +759,6 @@ func (j *jsonStream) extractRawObject() ([]byte, int64, error) {
 		e := j.end
 		segStart := p
 		for p < e {
-			c := b[p]
 			if inStr {
 				if esc {
 					esc = false
@@ -642,6 +766,12 @@ func (j *jsonStream) extractRawObject() ([]byte, int64, error) {
 					continue
 				}
 				for p < e {
+					for p < e && safeStrChar[b[p]] {
+						p++
+					}
+					if p >= e {
+						break
+					}
 					sc := b[p]
 					if sc == '"' {
 						inStr = false
@@ -661,7 +791,13 @@ func (j *jsonStream) extractRawObject() ([]byte, int64, error) {
 				}
 				continue
 			}
-			switch c {
+			for p < e && !braceOrQuote[b[p]] {
+				p++
+			}
+			if p >= e {
+				break
+			}
+			switch b[p] {
 			case '"':
 				inStr = true
 			case '{':
@@ -671,17 +807,11 @@ func (j *jsonStream) extractRawObject() ([]byte, int64, error) {
 				if depth == 0 {
 					p++
 					j.pos = p
-					if zeroCopy {
-						return b[startPos:p], startOff, nil
-					}
 					out = append(out, b[segStart:p]...)
 					return out, startOff, nil
 				}
 			}
 			p++
-		}
-		if zeroCopy {
-			return nil, 0, errors.New("unterminated object")
 		}
 		out = append(out, b[segStart:p]...)
 		j.pos = p
@@ -1055,6 +1185,41 @@ func (j *jsonStream) validateValue(dupStack []dupSet, depth int) error {
 }
 
 func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			const hexDigits = "0123456789abcdef"
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+		}
+		start = i + 1
+	}
+	dst = append(dst, s[start:]...)
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendJSONStringBytes(dst []byte, s []byte) []byte {
 	dst = append(dst, '"')
 	start := 0
 	for i := 0; i < len(s); i++ {

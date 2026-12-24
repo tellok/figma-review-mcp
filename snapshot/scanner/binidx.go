@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 const (
@@ -927,20 +929,146 @@ type VersionView struct {
 	Delta *DeltaIndex
 }
 
-func OpenVersionViewCached(dir string) (*VersionView, error) {
-	base, err := globalCache.GetBase(filepath.Join(dir, "index.idx"))
+type indexGenInfo struct {
+	Format   int    `json:"format"`
+	Dir      string `json:"dir"`
+	HasDelta bool   `json:"hasDelta"`
+}
+
+func readIndexGen(dir string) (indexGenInfo, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, "index.gen"))
 	if err != nil {
-		return nil, err
+		return indexGenInfo{}, false
 	}
-	var delta *DeltaIndex
-	dpath := filepath.Join(dir, "delta.idx")
-	if _, err := os.Stat(dpath); err == nil {
-		delta, err = globalCache.GetDelta(dpath)
-		if err != nil {
-			return nil, err
+	var info indexGenInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return indexGenInfo{}, false
+	}
+	if info.Format != 2 || !strings.HasPrefix(info.Dir, ".idxgen.") || strings.ContainsAny(info.Dir, `/\`) {
+		return indexGenInfo{}, false
+	}
+	return info, true
+}
+
+func resolveIndexDir(dir string) (string, string, bool) {
+	if info, ok := readIndexGen(dir); ok {
+		cand := filepath.Join(dir, info.Dir)
+		if _, err := os.Stat(filepath.Join(cand, "index.idx")); err == nil {
+			if !info.HasDelta {
+				return cand, info.Dir, false
+			}
+			if _, err := os.Stat(filepath.Join(cand, "delta.idx")); err == nil {
+				return cand, info.Dir, true
+			}
 		}
 	}
-	return &VersionView{Base: base, Delta: delta}, nil
+	_, err := os.Stat(filepath.Join(dir, "delta.idx"))
+	return dir, "", err == nil
+}
+
+func OpenVersionViewCached(dir string) (*VersionView, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		idxDir, genBefore, hasDelta := resolveIndexDir(dir)
+		base, err := globalCache.GetBase(filepath.Join(idxDir, "index.idx"))
+		if err != nil {
+			lastErr = err
+			_, genNow, _ := resolveIndexDir(dir)
+			if genNow != genBefore {
+				continue
+			}
+			return nil, err
+		}
+		var delta *DeltaIndex
+		if hasDelta {
+			delta, err = globalCache.GetDelta(filepath.Join(idxDir, "delta.idx"))
+			if err != nil {
+				lastErr = err
+				_, genNow, _ := resolveIndexDir(dir)
+				if genNow != genBefore {
+					continue
+				}
+				return nil, err
+			}
+		}
+		_, genAfter, _ := resolveIndexDir(dir)
+		if genAfter == genBefore {
+			return &VersionView{Base: base, Delta: delta}, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("index generation changed concurrently")
+}
+
+func OpenVersionPairCached(dirA, dirB string) (*VersionView, *VersionView, bool, error) {
+	idxA, genA, hasDeltaA := resolveIndexDir(dirA)
+	idxB, genB, hasDeltaB := resolveIndexDir(dirB)
+	shared := sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(idxB, "index.idx"))
+	if shared && genA == "" && genB == "" {
+		base, err := globalCache.GetBase(filepath.Join(idxA, "index.idx"))
+		if err == nil {
+			var deltaA, deltaB *DeltaIndex
+			if hasDeltaA {
+				deltaA, err = globalCache.GetDelta(filepath.Join(idxA, "delta.idx"))
+			}
+			if err == nil && hasDeltaB {
+				deltaB, err = globalCache.GetDelta(filepath.Join(idxB, "delta.idx"))
+			}
+			if err == nil {
+				_, genA2, _ := resolveIndexDir(dirA)
+				_, genB2, _ := resolveIndexDir(dirB)
+				if genA2 == "" && genB2 == "" {
+					return &VersionView{Base: base, Delta: deltaA}, &VersionView{Base: base, Delta: deltaB}, true, nil
+				}
+			}
+		}
+	}
+	va, err := OpenVersionViewCached(dirA)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	idxA, _, _ = resolveIndexDir(dirA)
+	idxB, _, _ = resolveIndexDir(dirB)
+	shared = sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(idxB, "index.idx"))
+	if shared {
+		var lastErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			curB, genBefore, hasDeltaB := resolveIndexDir(dirB)
+			if !sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(curB, "index.idx")) {
+				shared = false
+				break
+			}
+			var deltaB *DeltaIndex
+			if hasDeltaB {
+				deltaB, err = globalCache.GetDelta(filepath.Join(curB, "delta.idx"))
+				if err != nil {
+					lastErr = err
+					_, genNow, _ := resolveIndexDir(dirB)
+					if genNow != genBefore {
+						continue
+					}
+					return nil, nil, false, err
+				}
+			}
+			_, genAfter, _ := resolveIndexDir(dirB)
+			if genAfter == genBefore {
+				return va, &VersionView{Base: va.Base, Delta: deltaB}, true, nil
+			}
+		}
+		if shared {
+			if lastErr != nil {
+				return nil, nil, false, lastErr
+			}
+			return nil, nil, false, errors.New("index generation changed concurrently")
+		}
+	}
+	vb, err := OpenVersionViewCached(dirB)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return va, vb, false, nil
 }
 
 func (v *VersionView) Count() uint32 {

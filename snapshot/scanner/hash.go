@@ -16,6 +16,7 @@ const (
 )
 
 var safeStrChar [256]bool
+var braceOrQuote [256]bool
 
 func init() {
 	for c := 0x20; c < 0x80; c++ {
@@ -23,6 +24,9 @@ func init() {
 			safeStrChar[c] = true
 		}
 	}
+	braceOrQuote['"'] = true
+	braceOrQuote['{'] = true
+	braceOrQuote['}'] = true
 }
 
 func wymix(a, b uint64) uint64 {
@@ -239,6 +243,11 @@ func (h *nodeHasher) EndField() {
 // AddFieldHash directly folds a (key, 128-bit value hash) pair into the commutative accumulator.
 func (h *nodeHasher) AddFieldHash(k []byte, v0, v1 uint64) {
 	k0, k1 := wyHash128Bytes(k)
+	h.AddFieldHashHashed(k0, k1, v0, v1)
+}
+
+// AddFieldHashHashed folds a pre-hashed (k0, k1, v0, v1) pair into the commutative accumulator.
+func (h *nodeHasher) AddFieldHashHashed(k0, k1, v0, v1 uint64) {
 	f0 := wymix(k0^v0^wyp0, k1^v1^wyp1)
 	f1 := wymix(k1^v0^wyp2, k0^v1^wyp3)
 	h.acc0 += f0
@@ -307,6 +316,10 @@ func (d *dupSet) Reset() {
 }
 
 func (d *dupSet) InsertSlice(k []byte) bool {
+	return d.InsertSliceHashed(k, hashBytesFast(k))
+}
+
+func (d *dupSet) InsertSliceHashed(k []byte, h uint64) bool {
 	if d.spill != nil {
 		ks := string(k)
 		if _, ok := d.spill[ks]; ok {
@@ -315,7 +328,6 @@ func (d *dupSet) InsertSlice(k []byte) bool {
 		d.spill[ks] = struct{}{}
 		return true
 	}
-	h := hashBytesFast(k)
 	idx := h & (dupSlots - 1)
 	gen := d.gen
 	for {
@@ -344,6 +356,10 @@ func (d *dupSet) InsertSlice(k []byte) bool {
 }
 
 func (d *dupSet) InsertBytes(k []byte) bool {
+	return d.InsertBytesHashed(k, hashBytesFast(k))
+}
+
+func (d *dupSet) InsertBytesHashed(k []byte, h uint64) bool {
 	if d.spill != nil {
 		ks := string(k)
 		if _, ok := d.spill[ks]; ok {
@@ -352,7 +368,6 @@ func (d *dupSet) InsertBytes(k []byte) bool {
 		d.spill[ks] = struct{}{}
 		return true
 	}
-	h := hashBytesFast(k)
 	idx := h & (dupSlots - 1)
 	gen := d.gen
 	for {

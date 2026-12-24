@@ -1,11 +1,15 @@
 {
-  "version": "2.0-ab-regression",
+  "version": "2.1-abba-dual-metrics",
   "historicalReferenceCommit": "3038138b1f0809110f23ce482c2e9b51ed7a86de",
-  "regressionBaseCommit": "4cb8ce1c6656dc6882291a61e60a698c67e8b7ce",
-  "description": "Absolute performance budgets, full 64-char SHA-256 golden digests (verified against 3038138), and same-runner A/B relative regression tolerances (anchored to 4cb8ce1 / PR base).",
+  "firstOptReferenceCommit": "4cb8ce1c6656dc6882291a61e60a698c67e8b7ce",
+  "regressionBaseCommit": "e74ae4ce474a7f609718140ae0d17ab8968992ce",
+  "description": "Absolute performance budgets, full 64-char SHA-256 golden digests (verified against 3038138), and same-runner ABBA interleaved wall+CPU regression tolerances.",
   "abPolicy": {
     "defaultMaxRegressionPct": 20.0,
+    "cpuMaxRegressionPct": 25.0,
     "fastOpMinAbsMarginMs": 4.0,
+    "retestMaxRounds": 2,
+    "retestJitterIqrRatio": 0.25,
     "maxRssRegressionPct": 15.0,
     "maxDiskRegressionPct": 15.0,
     "maxFdDelta": 4
