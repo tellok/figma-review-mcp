@@ -1,0 +1,13 @@
+name: Install locked release tools
+description: Prepare Node and Changesets without lifecycle scripts
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v6
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - shell: bash
+      run: |
+        git show-ref --verify --quiet refs/heads/main || git branch main origin/main
+        npm ci --ignore-scripts --no-audit --no-fund
