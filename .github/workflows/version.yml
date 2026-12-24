@@ -1,0 +1,58 @@
+name: Version PR
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: maintain-figma-version
+  cancel-in-progress: false
+jobs:
+  maintain:
+    if: github.repository == 'tellok/figma-review-mcp' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pending
+        uses: tellok/actions/github-actions/changesets-version-pr@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          operation: detect
+      - if: steps.pending.outputs.found == 'true'
+        uses: ./.github/actions/toolchain
+      - id: plan
+        if: steps.pending.outputs.found == 'true'
+        run: python3 scripts/version.py plan
+      - if: steps.plan.outputs.ready == 'true'
+        env:
+          HAS_TOKEN: ${{ secrets.VERSION_PR_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" != true ]]; then
+            echo '::error::Configure VERSION_PR_TOKEN with Contents and Pull requests read/write for this repository.'
+            exit 1
+          fi
+      - if: steps.plan.outputs.ready == 'true'
+        uses: tellok/actions/github-actions/changesets-version-pr@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          operation: maintain
+          base: main
+          branch: release/version-update
+          managed-author: ''
+          github-token: ${{ secrets.VERSION_PR_TOKEN }}
+          title: ${{ steps.plan.outputs.title }}
+          commit-message: ${{ steps.plan.outputs.title }}
+          version-command: python3 scripts/version.py prepare
+          body-file: .release-tmp/body.md
+          allowed-paths: |
+            .changeset/*.md
+            .changeset/release.json
+            CHANGELOG.md
+            package.json
+            package-lock.json
+            index.ts
+            snapshot/compose.yaml
+            ops/build.sh

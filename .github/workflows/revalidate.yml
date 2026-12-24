@@ -1,0 +1,50 @@
+name: Revalidate updated base
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: check-${{ inputs.pr }}
+  cancel-in-progress: true
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          [[ $PR =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.state=="open" and .head.repo.full_name==$repo) |
+            "base="+.base.sha+"\nhead="+.head.sha+"\npr="+(.number|tostring)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/pull/${{ steps.identity.outputs.pr }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.identity.outputs.pr }}
+          BASE: ${{ steps.identity.outputs.base }}
+          HEAD_SHA: ${{ steps.identity.outputs.head }}
+        run: |
+          test "$(git show -s --format=%P HEAD)" = "$BASE $HEAD_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" >.git/current.json
+          unset GH_TOKEN
+          jq -e --arg head "$HEAD_SHA" --arg base "$BASE" '.head.sha==$head and .base.sha==$base' .git/current.json
+          if [[ $(jq -r .head.ref .git/current.json) == release/version-update ]]; then
+            jq -e --arg base "$BASE" '.base.ref=="main" and (.body | contains("<!-- ci-toolkit:version-pr -->\nSource: " + $base + "\n"))' .git/current.json
+            PR_TITLE=$(jq -r .title .git/current.json) python3 scripts/version.py verify
+          else
+            python3 scripts/version.py plan
+            python3 -m unittest discover -s scripts
+          fi

@@ -1,0 +1,22 @@
+name: Recheck changed PR targets
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write
+jobs:
+  refresh:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Recheck same-repository PRs using native merge refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate -X GET "repos/$GH_REPO/pulls" -f state=open -f base="$GITHUB_REF_NAME" -F per_page=100 --jq '.[] | select(.head.repo.full_name == .base.repo.full_name) | .number' |
+          while read -r pr; do
+            gh workflow run revalidate.yml --ref main -f pr="$pr"
+          done

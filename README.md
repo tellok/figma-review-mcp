@@ -4,7 +4,7 @@ Standalone read-only MCP server using the official TypeScript MCP SDK and the [F
 
 ## Run
 
-Use Node 20 or newer. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. The four standalone tools are `figma_get_comments`, `figma_get_file_versions`, `figma_get_file` and `figma_get_file_nodes`. The last two accept a pinned version. Direct reads have a 6 MiB limit.
+Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. The four standalone tools are `figma_get_comments`, `figma_get_file_versions`, `figma_get_file` and `figma_get_file_nodes`. The last two accept a pinned version. Direct reads have a 6 MiB limit.
 
 For all ten tools, follow the [worker guide](snapshot/README.md). On an ARM64 Mac with Go and Docker Desktop, `sh ops/build.sh` checks the builder, builds both images and runs the worker tests. Transfer images with docker save/load. Never build on the gateway host. Keep the existing cache directory and private IPC mount. Retain the previous images, compose file, registry and tool allowlist for rollback. Use the gateway name `figma-review`. The worker reuses existing indexes, result IDs and cache namespaces.
 
@@ -19,7 +19,7 @@ Use decimal **strings** for versions. For current comparisons, use `toVersion: "
 
 ## Benchmark
 
-Use a dedicated empty cache for each run. The OP-specific harness reads a credential from the existing gateway secret store. Pass worker image, adapter image, file key and two pinned versions to ops/bench.sh with ops/bench.mjs on standard input. It records end-to-end processing, 20 warm reads and separate process high-water marks. Compare result.json from both IPC directories before switching the gateway. Keep private fixtures out of git.
+Use a dedicated empty cache for each run. The harness expects a private disposable benchmark directory in BENCH_ROOT and FIGMA_API_KEY in its environment. Pass worker image, adapter image, file key and two pinned versions to ops/bench.sh with ops/bench.mjs on standard input. It records end-to-end processing, 20 warm reads and separate process high-water marks. Compare result.json from both IPC directories before switching the gateway. Keep private fixtures out of git.
 
 For a repeatable CPU test, mount the immutable snapshot cache read-only at /cache, an empty writable directory at /bench and ops/measure.py at /app/measure.py in a network-disabled worker container. Set SQLITE_TMPDIR=/bench and use the same two-CPU quota, 256 MiB limit, cached version directories and scope on both images. Run `python /app/measure.py BEFORE_DIR AFTER_DIR NODE_ID`. It times fresh indexing of the second raw file separately from comparison of the existing pinned indexes. CPU percentage includes child processes, with 100% representing one fully used core. Compare ordered row digests as well as counts. This excludes upstream download time.
 
@@ -27,17 +27,16 @@ For a repeatable CPU test, mount the immutable snapshot cache read-only at /cach
 
 The resident worker checks active files every five minutes and caches each active scope independently. Remove the old host timer and warming script. See the [worker guide](snapshot/README.md#resident-scheduling-in-120) for budgets, verification, cache compatibility and rollback.
 
-## Publishing a patch
+## Release workflow
 
-Update the package, lockfile, server version, compose and local build examples together. Push the tested commit to main, then push a new annotated tag matching the package version, e.g. `git tag -a v1.2.1 -m "Release 1.2.1" && git push origin refs/tags/v1.2.1`. Never move a published tag.
+The adapter and worker form one private npm project with two container outputs and one shared version. No npm publication or deployment runs in CI. The last complete release before migration was 1.2.0. The incomplete 1.2.1 source tag stays reserved.
 
-[Release](.github/workflows/release.yml) runs the adapter and containerized worker tests before publishing to GHCR. The adapter ships pure JS and the worker cross-compiles the Go scanner. Both images use explicit file allowlists. Keep native dependencies out of the adapter unless the build switches to target-specific installation. The workflow uses only the job token, grants package write to the build job and contents write to the release job, and leaves package visibility unchanged. Existing packages must grant Actions access to this repository.
+1. Use Node 24 and npm ci. Add a Changeset with `npx --no-install changeset` on the feature branch. Submit the markdown file with the feature PR. Leave versions, CHANGELOG and .changeset/release.json to the version workflow.
+2. On main the Version PR workflow detects pending files before installation. Changesets CLI 3.2.0 computes the bump. Store a repository-specific fine-grained PAT as VERSION_PR_TOKEN with Contents and Pull requests read/write for this repository. Only the maintenance component receives it. Missing credentials stop maintenance. After configuration rerun Version PR on main.
+3. Review release/version-update. The PR contains the package and lock versions, server version, local image references, changelog and source record. Read-only checks install from the lock and reproduce the proposed tree. A changed base requires a refreshed PR. Forks use native GitHub approval policies. Supplemental target rechecks are limited to same-repository PRs. No optional check skips are configured.
+4. Merge the approved version PR. Only a normal main push with a matching record, associated merged PR, original base, source marker and exact tree can release. Tag pushes do nothing. Formal tests and image acceptance use the original merge. Each architecture builds once per component. Temporary Docker archives stay on the hosted runner. Verified platform tags are reused on retries. No shared persistent build cache is assumed.
+5. The workflow assembles two revision-annotated indexes, checks both platform digests, pulls each child and creates the Git tag and Release with the exact changelog section and a versioned JSON manifest. Use the pinned pull commands from that Release. Authenticate to GHCR with read:packages only if needed. Set the worker compose image to the pulled reference or tag it locally before using pull_policy: never. Keep the previous pair and matching cache backup for [rollback](snapshot/README.md#migration-and-rollback).
 
-Each image uses the exact Git tag. The workflow checks the index and pulls both linux/amd64 and linux/arm64, verifying the platform and commit label before publishing release notes. Re-run failed jobs from Actions for transient failures. A retry verifies any existing versioned image instead of replacing it. A conflicting digest or revision requires investigation and a new patch tag. The release contains immutable pull commands. For a private package, authenticate with a credential authorized for read:packages via docker login --password-stdin. Never store it in the repository or image.
+For recovery run Verified image release from main with the original version PR number and full 40-character merge SHA. The same gate rejects unrelated sources. A conflicting tag, manifest or attachment stops publication. Manual recovery does not advance Latest. Rerun a failed job for transient failures. A missing local archive can be recreated from a verified platform image. Only the release job can write packages and releases. Avoid placing secrets in build inputs or design files in the repository.
 
-```sh
-docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-mcp:v1.2.1
-docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-worker:v1.2.1
-```
-
-Use the release digests for deployment and retain the previous pair for rollback. See the [worker migration guide](snapshot/README.md#migration-and-rollback). Local compose examples use local image names. Override those names with the pulled GHCR references or retag locally before starting with pull_policy: never.
+The shared components were checked on 2026-12-24 against tellok/actions main at 9df224593aad286a012adc6760fa7de7cb175e22. The workflow follows the single-unit version PR pattern of tellok/futu-service-mcp at 5220be660853dd4942e57c493dd6a385fb4273ab.

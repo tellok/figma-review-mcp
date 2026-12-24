@@ -1,102 +1,122 @@
-name: Release
+name: Verified image release
 on:
   push:
-    tags: ['v*']
-
-permissions: {}
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Original merged version PR number
+        required: true
+        type: string
+      merge_sha:
+        description: Original full merge SHA on main
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Validate release version and run adapter tests
-        run: |
-          test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
-          grep -F "version: \"${GITHUB_REF_NAME#v}\"" index.ts
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm test
-      - name: Run worker tests against the built image
-        run: |
-          docker build -t worker-test snapshot
-          docker run --rm --network none -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" worker-test python -m unittest -v test_engine
-
-  images:
-    needs: test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
+  gate:
+    runs-on: ubuntu-latest
+    if: github.repository == 'tellok/figma-review-mcp' && github.ref == 'refs/heads/main' && !github.event.deleted
     outputs:
-      mcp: ${{ steps.publish.outputs.mcp }}
-      worker: ${{ steps.publish.outputs.worker }}
+      sources: ${{ steps.gate.outputs.sources }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Log in to GHCR
+      - id: gate
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish and verify both platforms
-        id: publish
-        run: bash ops/publish-images.sh
-      - if: always()
-        run: docker logout ghcr.io
-
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/eligible.py
   release:
-    needs: images
+    needs: gate
+    if: needs.gate.outputs.sources != '[]' && needs.gate.outputs.sources != ''
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON(needs.gate.outputs.sources) }}
+    concurrency:
+      group: publish-figma-review
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 45
     permissions:
       contents: write
+      packages: write
+    env:
+      SOURCE: ${{ matrix.source }}
     steps:
-      - name: Publish verified references and generated changes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          MCP: ${{ needs.images.outputs.mcp }}
-          WORKER: ${{ needs.images.outputs.worker }}
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - id: unit
+        name: Reproduce the approved tree and check for tag conflicts
         run: |
-          set -euo pipefail
-          tag=$GITHUB_REF_NAME
-          for digest in "$MCP" "$WORKER"; do
-            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          done
-          if gh release view "$tag" --json body -q .body >published.md; then
-            grep -Fq "$MCP" published.md && grep -Fq "$WORKER" published.md || exit 1
-            echo "Already published with these digests"
-            exit 0
+          python3 scripts/version.py verify
+          version=$(jq -r .version .changeset/release.json)
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$SOURCE"
           fi
-          {
-            echo "Commit $GITHUB_SHA"
-            echo
-            echo 'Verified platforms: linux/amd64 and linux/arm64'
-            echo
-            echo '| Image | Manifest digest |'
-            echo '| --- | --- |'
-            echo "| ghcr.io/tellok/figma-review-mcp:$tag | $MCP |"
-            echo "| ghcr.io/tellok/figma-review-worker:$tag | $WORKER |"
-            echo
-            echo 'Authenticate to GHCR with package read access when required. Remove --platform linux/arm64 to use the host platform.'
-            echo
-            echo '```sh'
-            echo "docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-mcp@$MCP"
-            echo "docker pull --platform linux/arm64 ghcr.io/tellok/figma-review-worker@$WORKER"
-            echo '```'
-            echo
-            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body
-            echo
-            echo '### Commits'
-            gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '"- " + (.commit.message | split("\n")[0])'
-          } >notes.md
-          gh release create "$tag" --verify-tag --title "Figma Review MCP $tag" --notes-file notes.md
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          echo "Source $SOURCE, workflow ${{ github.workflow_sha }}" >>"$GITHUB_STEP_SUMMARY"
+      - name: Test adapter and delivery rules
+        run: |
+          npm run build
+          node --test --test-reporter=tap latest.test.mjs | tee .release-tmp/tests.tap
+          grep -Eq '^# pass [1-9]' .release-tmp/tests.tap
+          grep -Fx '# skipped 0' .release-tmp/tests.tap
+          python3 -m unittest discover -s scripts
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+          cache-image: false
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Accept and publish worker amd64
+        uses: ./.github/actions/platform
+        with:
+          component: worker
+          arch: amd64
+          context: ./snapshot
+          token: ${{ github.token }}
+      - name: Accept and publish worker arm64
+        uses: ./.github/actions/platform
+        with:
+          component: worker
+          arch: arm64
+          context: ./snapshot
+          token: ${{ github.token }}
+      - name: Accept and publish mcp amd64
+        uses: ./.github/actions/platform
+        with:
+          component: mcp
+          arch: amd64
+          context: .
+          token: ${{ github.token }}
+      - name: Accept and publish mcp arm64
+        uses: ./.github/actions/platform
+        with:
+          component: mcp
+          arch: arm64
+          context: .
+          token: ${{ github.token }}
+      - id: manifest
+        name: Verify OCI indexes and pull each platform
+        run: python3 scripts/manifest.py
+      - uses: tellok/actions/github-actions/github-release@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          source: ${{ matrix.source }}
+          tag: v${{ steps.unit.outputs.version }}
+          name: Figma Review MCP v${{ steps.unit.outputs.version }}
+          notes-file: .release-tmp/notes.md
+          assets-file: .release-tmp/assets.json
+          latest: ${{ steps.manifest.outputs.latest }}
