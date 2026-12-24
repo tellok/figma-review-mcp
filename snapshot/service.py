@@ -34,6 +34,7 @@ from engine import (
     is_delta_dir,
     lookup_pos_meta,
     needs_upgrade,
+    read_version_info,
     snapshot,
     upgrade_version_dir,
 )
@@ -154,6 +155,20 @@ def _read_json_cached(path, st=None):
     data = json.loads(raw.decode())
     _json_cache.put(ckey, data, size=len(raw) * 2)
     return data
+
+
+def _read_version_info_cached(path):
+    """Read authoritative version info.json (generation-scoped if upgraded, else top-level)."""
+    idx_dir = active_index_dir(path)
+    if idx_dir != path:
+        gen_info = idx_dir / "info.json"
+        st = _stat_or_none(gen_info)
+        if st is not None:
+            try:
+                return _read_json_cached(gen_info, st)
+            except (ValueError, UnicodeDecodeError, OSError):
+                pass
+    return _read_json_cached(path / "info.json")
 
 
 def _read_page_cached(db_path, st, offset, limit):
@@ -303,9 +318,9 @@ def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
             ):
                 try:
                     mtime = entry.stat().st_mtime_ns
+                    is_delta = is_delta_dir(entry)
                 except OSError:
                     continue
-                is_delta = is_delta_dir(entry)
                 candidates.append((is_delta, -mtime, entry))
     if not candidates:
         return 0
@@ -371,7 +386,7 @@ def comparison(root, params, dirs, hits, started):
         compareMs=round((time.monotonic() - begin) * 1000),
         pairCacheHit=reused,
         filteredFromPair=bool(ids),
-        snapshots=[json.loads((p / "info.json").read_bytes().decode()) for p in dirs],
+        snapshots=[read_version_info(p) for p in dirs],
         state="ready",
         jobId=job,
         initialSnapshotHits=hits,
@@ -391,19 +406,22 @@ def active_pages(identity, versions, ids):
     with lock:
         for v in reversed(versions):
             path = root / v
-            if not ids or not (active_index_dir(path) / "index.db").exists():
+            try:
+                if not ids or not (active_index_dir(path) / "index.db").exists():
+                    continue
+                with contextlib.closing(connect(path)) as db:
+                    spans_mode = _db_has_main_spans(db)
+                    for nid in ids:
+                        row = db.execute(
+                            "SELECT id,parent FROM nodes WHERE id=?", (nid,)
+                        ).fetchone()
+                        while row and row[1] and row[1] != 1:
+                            meta = lookup_pos_meta(db, row[1], spans_mode)
+                            row = (meta[1], meta[0]) if meta else None
+                        if row and row[1] == 1:
+                            pages.setdefault(nid, []).append(row[0])
+            except OSError:
                 continue
-            with contextlib.closing(connect(path)) as db:
-                spans_mode = _db_has_main_spans(db)
-                for nid in ids:
-                    row = db.execute(
-                        "SELECT id,parent FROM nodes WHERE id=?", (nid,)
-                    ).fetchone()
-                    while row and row[1] and row[1] != 1:
-                        meta = lookup_pos_meta(db, row[1], spans_mode)
-                        row = (meta[1], meta[0]) if meta else None
-                    if row and row[1] == 1:
-                        pages.setdefault(nid, []).append(row[0])
     return list(dict.fromkeys([p for nid in ids for p in pages.get(nid, [])] + ids))
 
 
@@ -478,9 +496,7 @@ def worker():
                 result = comparison(root, params, dirs, hits, started)
             else:
                 result = {
-                    "snapshots": [
-                        json.loads((dirs[0] / "info.json").read_bytes().decode())
-                    ],
+                    "snapshots": [read_version_info(dirs[0])],
                     "state": "ready",
                     "jobId": job,
                     "complete": True,
@@ -733,7 +749,7 @@ def dispatch(name, a, token, warm=False):
     if scheduler:
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
     _touch_throttled(path, st_dir, now)
-    info = _read_json_cached(path / "info.json")
+    info = _read_version_info_cached(path)
     if name == "figma_get_snapshot_info":
         return dict(state="ready", **info)
     if name == "figma_download_snapshot":
@@ -841,9 +857,7 @@ def _dispatch_encoded(name, a, token):
                         and (view != "summary" or os.path.exists(base_job + ".gz"))
                     ):
                         now = time.time()
-                        st_root = _stat_or_none(root_s)
-                        if st_root is not None:
-                            _touch_throttled(root_s, st_root, now)
+                        _touch_throttled(root_s, None, now)
                         st_status = _touch_throttled(status_s, st_status, now)
                         st_db = _touch_throttled(db_s, st_db, now)
                         _touch_throttled(fv_s, st_fv, now)
@@ -872,11 +886,68 @@ def _dispatch_encoded(name, a, token):
     return answer, encode(answer)
 
 
+class _FastHeaders:
+    """Minimal case-insensitive HTTP header container avoiding email.parser overhead."""
+
+    __slots__ = ("_d",)
+
+    def __init__(self, d):
+        self._d = d
+
+    def __getitem__(self, key):
+        return self._d[key.lower()]
+
+    def get(self, key, default=None):
+        return self._d.get(key.lower(), default)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass
+
+    def parse_request(self):
+        """Fast HTTP/1.1 request & header parser bypassing email.parser for common RPC requests."""
+        self.command = None
+        self.request_version = self.default_request_version
+        self.close_connection = True
+        raw_req = self.raw_requestline
+        if not raw_req:
+            return False
+        try:
+            req_line = raw_req.rstrip(b"\r\n").decode("iso-8859-1")
+            parts = req_line.split(" ")
+            if len(parts) != 3 or parts[2] != "HTTP/1.1":
+                return super().parse_request()
+            cmd, path, ver = parts
+            hdrs = {}
+            rfile = self.rfile
+            for _ in range(64):
+                line = rfile.readline(65537)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                if len(line) > 65536:
+                    self.send_error(431)
+                    return False
+                colon = line.find(b":")
+                if colon <= 0:
+                    return super().parse_request()
+                k = line[:colon].decode("iso-8859-1").strip().lower()
+                v = line[colon + 1 :].decode("iso-8859-1").strip()
+                hdrs[k] = v
+            else:
+                self.send_error(431)
+                return False
+            self.command = cmd
+            self.path = path
+            self.request_version = ver
+            self.headers = _FastHeaders(hdrs)
+            conn = hdrs.get("connection", "").lower()
+            self.close_connection = conn == "close"
+            return True
+        except Exception:  # noqa: BLE001 - fall back to stdlib parser on edge syntax
+            return super().parse_request()
 
     def do_POST(self):
         start = time.monotonic()
@@ -893,21 +964,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             answer = {"state": "error", "error": type(err).__name__, "complete": False}
             data = encode(answer)
+        resp = (
+            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode(
+                "ascii"
+            )
+            + data
+        )
+        self.wfile.write(resp)
+        cache_hit = answer.get("cacheHit", False)
         print(
             "rpc",
             answer.get("state", "ok"),
             answer.get("error", "-"),
             "cache",
-            answer.get("cacheHit", False),
+            cache_hit,
             "ms",
             round((time.monotonic() - start) * 1000),
-            flush=True,
+            flush=not cache_hit,
         )
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
 
     def do_GET(self):
         with lock:

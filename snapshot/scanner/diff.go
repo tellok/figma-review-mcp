@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -55,6 +54,9 @@ func (p *pyParser) skipWS() {
 	b := p.b
 	i := p.pos
 	n := len(b)
+	if i < n && b[i] > ' ' {
+		return
+	}
 	for i < n && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') {
 		i++
 	}
@@ -62,45 +64,65 @@ func (p *pyParser) skipWS() {
 }
 
 func (p *pyParser) skipRawVal() error {
-	p.skipWS()
-	if p.pos >= len(p.b) {
-		return io.ErrUnexpectedEOF
-	}
 	b := p.b
 	n := len(b)
-	switch b[p.pos] {
+	i := p.pos
+	if i < n && b[i] <= ' ' {
+		for i < n && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') {
+			i++
+		}
+	}
+	if i >= n {
+		p.pos = i
+		return io.ErrUnexpectedEOF
+	}
+	switch b[i] {
 	case '"':
-		p.pos++
-		for p.pos < n {
-			c := b[p.pos]
+		i++
+		for i < n {
+			for i < n && safeStrChar[b[i]] {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			c := b[i]
 			if c == '"' {
-				p.pos++
+				p.pos = i + 1
 				return nil
 			}
 			if c == '\\' {
-				p.pos += 2
+				i += 2
 				continue
 			}
-			p.pos++
+			i++
 		}
+		p.pos = i
 		return io.ErrUnexpectedEOF
 	case '{', '[':
-		depth := 0
-		for p.pos < n {
-			c := b[p.pos]
+		depth := 1
+		i++
+		for i < n {
+			c := b[i]
 			if c == '"' {
-				p.pos++
-				for p.pos < n {
-					sc := b[p.pos]
+				i++
+				for i < n {
+					for i < n && safeStrChar[b[i]] {
+						i++
+					}
+					if i >= n {
+						break
+					}
+					sc := b[i]
 					if sc == '"' {
-						p.pos++
+						i++
 						break
 					}
 					if sc == '\\' {
-						p.pos += 2
+						i += 2
 						continue
 					}
-					p.pos++
+					i++
 				}
 				continue
 			}
@@ -109,21 +131,24 @@ func (p *pyParser) skipRawVal() error {
 			} else if c == '}' || c == ']' {
 				depth--
 				if depth == 0 {
-					p.pos++
+					p.pos = i + 1
 					return nil
 				}
 			}
-			p.pos++
+			i++
 		}
+		p.pos = i
 		return io.ErrUnexpectedEOF
 	default:
-		for p.pos < n {
-			c := b[p.pos]
-			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+		for i < n {
+			c := b[i]
+			if c == ',' || c == '}' || c == ']' || c <= ' ' {
+				p.pos = i
 				return nil
 			}
-			p.pos++
+			i++
 		}
+		p.pos = i
 		return nil
 	}
 }
@@ -136,30 +161,40 @@ type rawField struct {
 var childrenKeyBytes = []byte("children")
 
 func (p *pyParser) parseStrBytes() ([]byte, error) {
-	if p.b[p.pos] != '"' {
+	b := p.b
+	n := len(b)
+	i := p.pos
+	if i >= n || b[i] != '"' {
 		return nil, errors.New("expected string")
 	}
-	start := p.pos
-	p.pos++
+	start := i
+	i++
 	hasEsc := false
-	for p.pos < len(p.b) {
-		c := p.b[p.pos]
+	for i < n {
+		for i < n && safeStrChar[b[i]] {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		c := b[i]
 		if c == '"' {
-			p.pos++
+			p.pos = i + 1
 			if !hasEsc {
-				return p.b[start+1 : p.pos-1], nil
+				return b[start+1 : i], nil
 			}
 			var s string
-			err := json.Unmarshal(p.b[start:p.pos], &s)
+			err := json.Unmarshal(b[start:p.pos], &s)
 			return []byte(s), err
 		}
 		if c == '\\' {
 			hasEsc = true
-			p.pos += 2
+			i += 2
 			continue
 		}
-		p.pos++
+		i++
 	}
+	p.pos = i
 	return nil, io.ErrUnexpectedEOF
 }
 
@@ -175,24 +210,32 @@ func parseTopRawFields(buf []byte, children []byte, dst []rawField) ([]rawField,
 	p.skipWS()
 	if p.pos < len(buf) && buf[p.pos] != '}' {
 		for {
-			p.skipWS()
+			if p.pos < len(buf) && buf[p.pos] <= ' ' {
+				p.skipWS()
+			}
 			k, err := p.parseStrBytes()
 			if err != nil {
 				return nil, err
 			}
-			p.skipWS()
+			if p.pos < len(buf) && buf[p.pos] <= ' ' {
+				p.skipWS()
+			}
 			if p.pos >= len(buf) || buf[p.pos] != ':' {
 				return nil, errors.New("expected :")
 			}
 			p.pos++
-			p.skipWS()
+			if p.pos < len(buf) && buf[p.pos] <= ' ' {
+				p.skipWS()
+			}
 			vs := p.pos
 			if err := p.skipRawVal(); err != nil {
 				return nil, err
 			}
 			ve := p.pos
 			dst = append(dst, rawField{k: k, raw: buf[vs:ve]})
-			p.skipWS()
+			if p.pos < len(buf) && buf[p.pos] <= ' ' {
+				p.skipWS()
+			}
 			if p.pos < len(buf) && buf[p.pos] == ',' {
 				p.pos++
 				continue
@@ -322,69 +365,97 @@ func (p *pyParser) parseVal() (pyVal, error) {
 }
 
 func (p *pyParser) parseStr() (string, error) {
-	if p.b[p.pos] != '"' {
+	b := p.b
+	n := len(b)
+	i := p.pos
+	if i >= n || b[i] != '"' {
 		return "", errors.New("expected string")
 	}
-	start := p.pos
-	p.pos++
+	start := i
+	i++
 	hasEsc := false
-	for p.pos < len(p.b) {
-		c := p.b[p.pos]
+	for i < n {
+		for i < n && safeStrChar[b[i]] {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		c := b[i]
 		if c == '"' {
-			p.pos++
+			p.pos = i + 1
 			if !hasEsc {
-				return string(p.b[start+1 : p.pos-1]), nil
+				return string(b[start+1 : i]), nil
 			}
 			var s string
-			err := json.Unmarshal(p.b[start:p.pos], &s)
+			err := json.Unmarshal(b[start:p.pos], &s)
 			return s, err
 		}
 		if c == '\\' {
 			hasEsc = true
-			p.pos += 2
+			i += 2
 			continue
 		}
-		p.pos++
+		i++
 	}
+	p.pos = i
 	return "", io.ErrUnexpectedEOF
 }
 
 func (p *pyParser) parseNum() (pyVal, error) {
+	b := p.b
+	n := len(b)
 	start := p.pos
 	isFloat := false
-	if p.b[p.pos] == '-' {
-		p.pos++
+	neg := false
+	i := start
+	if i < n && b[i] == '-' {
+		neg = true
+		i++
 	}
-	for p.pos < len(p.b) && p.b[p.pos] >= '0' && p.b[p.pos] <= '9' {
-		p.pos++
+	digStart := i
+	for i < n && b[i] >= '0' && b[i] <= '9' {
+		i++
 	}
-	if p.pos < len(p.b) && p.b[p.pos] == '.' {
+	digEnd := i
+	if i < n && b[i] == '.' {
 		isFloat = true
-		p.pos++
-		for p.pos < len(p.b) && p.b[p.pos] >= '0' && p.b[p.pos] <= '9' {
-			p.pos++
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
 		}
 	}
-	if p.pos < len(p.b) && (p.b[p.pos] == 'e' || p.b[p.pos] == 'E') {
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
 		isFloat = true
-		p.pos++
-		if p.pos < len(p.b) && (p.b[p.pos] == '+' || p.b[p.pos] == '-') {
-			p.pos++
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
 		}
-		for p.pos < len(p.b) && p.b[p.pos] >= '0' && p.b[p.pos] <= '9' {
-			p.pos++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
 		}
 	}
-	raw := string(p.b[start:p.pos])
+	p.pos = i
+	if !isFloat && digEnd > digStart && digEnd-digStart <= 18 {
+		var u int64
+		for k := digStart; k < digEnd; k++ {
+			u = u*10 + int64(b[k]-'0')
+		}
+		if neg {
+			u = -u
+		}
+		return pyVal{kind: pyInt, i: u}, nil
+	}
+	raw := string(b[start:i])
 	if isFloat {
 		f, err := strconv.ParseFloat(raw, 64)
 		return pyVal{kind: pyFloat, f: f}, err
 	}
-	i, err := strconv.ParseInt(raw, 10, 64)
+	iv, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
 		return pyVal{kind: pyBigInt, s: raw}, nil
 	}
-	return pyVal{kind: pyInt, i: i}, nil
+	return pyVal{kind: pyInt, i: iv}, nil
 }
 
 func appendPyFloat(dst []byte, f float64) []byte {
@@ -396,14 +467,14 @@ func appendPyFloat(dst []byte, f float64) []byte {
 	}
 	abs := math.Abs(f)
 	if abs < 1e-4 || abs >= 1e16 {
-		return append(dst, strconv.FormatFloat(f, 'e', -1, 64)...)
+		return strconv.AppendFloat(dst, f, 'e', -1, 64)
 	}
-	s := strconv.FormatFloat(f, 'f', -1, 64)
-	if strings.IndexByte(s, '.') < 0 {
-		dst = append(dst, s...)
-		return append(dst, ".0"...)
+	before := len(dst)
+	dst = strconv.AppendFloat(dst, f, 'f', -1, 64)
+	if bytes.IndexByte(dst[before:], '.') < 0 {
+		dst = append(dst, ".0"...)
 	}
-	return append(dst, s...)
+	return dst
 }
 
 func appendPyVal(dst []byte, v *pyVal) []byte {
@@ -643,48 +714,138 @@ func readNodeRaw(m *mmapFile, n *ResolvedNode, buf []byte) ([]byte, []byte, erro
 	return buf, buf, nil
 }
 
-func appendSummary(dst []byte, v *VersionView, n *ResolvedNode, pathCache map[uint32][]byte) []byte {
+func truncateRunesBytes(b []byte, maxRunes int) []byte {
+	if len(b) <= maxRunes {
+		return b
+	}
+	n := 0
+	for i := 0; i < len(b); {
+		if n == maxRunes {
+			return b[:i]
+		}
+		if b[i] < utf8.RuneSelf {
+			i++
+		} else {
+			_, sz := utf8.DecodeRune(b[i:])
+			i += sz
+		}
+		n++
+	}
+	return b
+}
+
+func appendBriefRaw(dst []byte, raw []byte) []byte {
+	if len(raw) < 512 {
+		return append(dst, raw...)
+	}
+	sum := sha256.Sum256(raw)
+	prev := raw
+	if len(prev) > 100 {
+		prev = prev[:100]
+	}
+	dst = append(dst, `{"bytes":`...)
+	dst = strconv.AppendInt(dst, int64(len(raw)), 10)
+	dst = append(dst, `,"preview":`...)
+	dst = appendJSONString(dst, decodeUTF8Ignore(prev))
+	dst = append(dst, `,"sha256":"`...)
+	var hx [64]byte
+	hex.Encode(hx[:], sum[:])
+	dst = append(dst, hx[:]...)
+	dst = append(dst, `"}`...)
+	return dst
+}
+
+// isSimpleJSONString returns true if raw is a valid JSON string literal containing no escapes or control chars.
+func isSimpleJSONString(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	for i := 0; i < len(inner); i++ {
+		if !safeStrChar[inner[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+// isSimpleJSONInt returns true if raw is a canonical JSON integer literal (excluding -0).
+func isSimpleJSONInt(raw []byte) bool {
+	n := len(raw)
+	if n == 0 || n > 19 {
+		return false
+	}
+	i := 0
+	if raw[0] == '-' {
+		if n < 2 || raw[1] == '0' {
+			return false
+		}
+		i = 1
+	} else if raw[0] == '0' {
+		return n == 1
+	}
+	for ; i < n; i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func appendSummary(dst []byte, v *VersionView, n *ResolvedNode, pathCache map[uint32][]byte, pathScratch []byte) ([]byte, []byte) {
 	if n == nil {
-		return append(dst, "null"...)
+		return append(dst, "null"...), pathScratch
 	}
 	dst = append(dst, `{"name":`...)
-	dst = appendJSONString(dst, truncateRunes(n.Name, 200))
+	dst = appendJSONStringBytes(dst, truncateRunesBytes(n.Name, 200))
 	dst = append(dst, `,"path":[`...)
 	if n.Parent != 0 {
 		if cached, ok := pathCache[n.Parent]; ok {
 			dst = append(dst, cached...)
 		} else {
-			var parts [][2]string
+			var stackParts [32][2][]byte
+			parts := stackParts[:0]
 			p := n.Parent
-			for p != 0 {
-				anc, ok := v.ByPos(p)
-				if !ok {
-					break
+			if v.Delta == nil {
+				base := v.Base
+				for p != 0 && int(p) <= len(base.Nodes) {
+					an := &base.Nodes[p-1]
+					parts = append(parts, [2][]byte{base.IDBytes(an), truncateRunesBytes(base.NameBytes(an), 100)})
+					p = an.Parent
 				}
-				parts = append(parts, [2]string{anc.ID, truncateRunes(anc.Name, 100)})
-				p = anc.Parent
+			} else {
+				for p != 0 {
+					anc, ok := v.ByPos(p)
+					if !ok {
+						break
+					}
+					parts = append(parts, [2][]byte{anc.ID, truncateRunesBytes(anc.Name, 100)})
+					p = anc.Parent
+				}
 			}
-			var pb []byte
+			pathScratch = pathScratch[:0]
 			for i := len(parts) - 1; i >= 0; i-- {
-				if len(pb) > 0 {
-					pb = append(pb, ',')
+				if len(pathScratch) > 0 {
+					pathScratch = append(pathScratch, ',')
 				}
-				pb = append(pb, '[')
-				pb = appendJSONString(pb, parts[i][0])
-				pb = append(pb, ',')
-				pb = appendJSONString(pb, parts[i][1])
-				pb = append(pb, ']')
+				pathScratch = append(pathScratch, '[')
+				pathScratch = appendJSONStringBytes(pathScratch, parts[i][0])
+				pathScratch = append(pathScratch, ',')
+				pathScratch = appendJSONStringBytes(pathScratch, parts[i][1])
+				pathScratch = append(pathScratch, ']')
 			}
 			if len(pathCache) < 8192 {
+				pb := make([]byte, len(pathScratch))
+				copy(pb, pathScratch)
 				pathCache[n.Parent] = pb
 			}
-			dst = append(dst, pb...)
+			dst = append(dst, pathScratch...)
 		}
 	}
 	dst = append(dst, `],"type":`...)
 	dst = appendJSONString(dst, n.Kind)
 	dst = append(dst, '}')
-	return dst
+	return dst, pathScratch
 }
 
 type posRange struct{ start, end uint32 }
@@ -723,7 +884,7 @@ func inRanges(pos uint32, ranges []posRange) bool {
 }
 
 type candItem struct {
-	id    string
+	id    []byte
 	moved bool
 	oldOK bool
 	newOK bool
@@ -759,19 +920,23 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 			}
 			moved := false
 			if oka && okb {
-				pa, hasPA := va.ParentID(na.Parent)
-				pb, hasPB := vb.ParentID(nb.Parent)
-				moved = (hasPA != hasPB) || (pa != pb)
+				pa, hasPA := va.ParentIDBytes(na.Parent)
+				pb, hasPB := vb.ParentIDBytes(nb.Parent)
+				moved = (hasPA != hasPB) || !bytes.Equal(pa, pb)
 				if !moved && bytes.Equal(na.Hash, nb.Hash) {
 					continue
 				}
 			}
 			inA := oka && inRanges(na.Pos, rangesA)
 			inB := okb && inRanges(nb.Pos, rangesB)
+			idB := na.ID
+			if !oka {
+				idB = nb.ID
+			}
 			if inA {
-				pass1 = append(pass1, candItem{id: id, moved: moved, oldOK: oka, newOK: okb, oldN: na, newN: nb})
+				pass1 = append(pass1, candItem{id: idB, moved: moved, oldOK: oka, newOK: okb, oldN: na, newN: nb})
 			} else if inB {
-				pass2 = append(pass2, candItem{id: id, moved: moved, oldOK: oka, newOK: okb, oldN: na, newN: nb})
+				pass2 = append(pass2, candItem{id: idB, moved: moved, oldOK: oka, newOK: okb, oldN: na, newN: nb})
 			}
 		}
 		sort.Slice(pass1, func(i, j int) bool { return pass1[i].oldN.Pos < pass1[j].oldN.Pos })
@@ -793,7 +958,7 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 		if fullA {
 			seenB = make([]bool, len(baseB.Nodes)+1)
 		}
-		var out []candItem
+		out := make([]candItem, 0, 256)
 		for _, r := range rangesA {
 			for pos := r.start; pos <= r.end; pos++ {
 				na := &baseA.Nodes[pos-1]
@@ -809,7 +974,7 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 					nb = baseB.LookupIDBytes(idB)
 				}
 				if nb == nil {
-					out = append(out, candItem{id: string(idB), oldOK: true, oldN: va.resolveFromBase(int(pos-1), na.Pos, na.EndPos, na.Parent, 0)})
+					out = append(out, candItem{id: idB, oldOK: true, oldN: va.resolveFromBase(int(pos-1), na.Pos, na.EndPos, na.Parent, 0)})
 					continue
 				}
 				if fullA {
@@ -827,7 +992,7 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 				}
 				if moved || !hashSame {
 					out = append(out, candItem{
-						id: string(idB), moved: moved, oldOK: true, newOK: true,
+						id: idB, moved: moved, oldOK: true, newOK: true,
 						oldN: va.resolveFromBase(int(pos-1), na.Pos, na.EndPos, na.Parent, 0),
 						newN: vb.resolveFromBase(int(nb.Pos-1), nb.Pos, nb.EndPos, nb.Parent, 0),
 					})
@@ -845,12 +1010,12 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 				nb := &baseB.Nodes[pos-1]
 				idB := baseB.IDBytes(nb)
 				if fullA {
-					out = append(out, candItem{id: string(idB), newOK: true, newN: vb.resolveFromBase(int(pos-1), nb.Pos, nb.EndPos, nb.Parent, 0)})
+					out = append(out, candItem{id: idB, newOK: true, newN: vb.resolveFromBase(int(pos-1), nb.Pos, nb.EndPos, nb.Parent, 0)})
 					continue
 				}
 				na := baseA.LookupIDBytes(idB)
 				if na == nil {
-					out = append(out, candItem{id: string(idB), newOK: true, newN: vb.resolveFromBase(int(pos-1), nb.Pos, nb.EndPos, nb.Parent, 0)})
+					out = append(out, candItem{id: idB, newOK: true, newN: vb.resolveFromBase(int(pos-1), nb.Pos, nb.EndPos, nb.Parent, 0)})
 					continue
 				}
 				if inRanges(na.Pos, rangesA) {
@@ -867,7 +1032,7 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 				}
 				if moved || !hashSame {
 					out = append(out, candItem{
-						id: string(idB), moved: moved, oldOK: true, newOK: true,
+						id: idB, moved: moved, oldOK: true, newOK: true,
 						oldN: va.resolveFromBase(int(na.Pos-1), na.Pos, na.EndPos, na.Parent, 0),
 						newN: vb.resolveFromBase(int(pos-1), nb.Pos, nb.EndPos, nb.Parent, 0),
 					})
@@ -884,14 +1049,14 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 			if !oka {
 				continue
 			}
-			nb, okb := vb.ByID(na.ID)
+			nb, okb := vb.ByIDBytes(na.ID)
 			if !okb {
 				out = append(out, candItem{id: na.ID, oldOK: true, oldN: na})
 				continue
 			}
-			pa, hasPA := va.ParentID(na.Parent)
-			pb, hasPB := vb.ParentID(nb.Parent)
-			moved := (hasPA != hasPB) || (pa != pb)
+			pa, hasPA := va.ParentIDBytes(na.Parent)
+			pb, hasPB := vb.ParentIDBytes(nb.Parent)
+			moved := (hasPA != hasPB) || !bytes.Equal(pa, pb)
 			if moved || !bytes.Equal(na.Hash, nb.Hash) {
 				out = append(out, candItem{id: na.ID, moved: moved, oldOK: true, newOK: true, oldN: na, newN: nb})
 			}
@@ -904,7 +1069,7 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 			if !okb {
 				continue
 			}
-			na, oka := va.ByID(nb.ID)
+			na, oka := va.ByIDBytes(nb.ID)
 			if !oka {
 				out = append(out, candItem{id: nb.ID, newOK: true, newN: nb})
 				continue
@@ -912,9 +1077,9 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 			if fullA || inRanges(na.Pos, rangesA) {
 				continue
 			}
-			pa, hasPA := va.ParentID(na.Parent)
-			pb, hasPB := vb.ParentID(nb.Parent)
-			moved := (hasPA != hasPB) || (pa != pb)
+			pa, hasPA := va.ParentIDBytes(na.Parent)
+			pb, hasPB := vb.ParentIDBytes(nb.Parent)
+			moved := (hasPA != hasPB) || !bytes.Equal(pa, pb)
 			if moved || !bytes.Equal(na.Hash, nb.Hash) {
 				out = append(out, candItem{id: nb.ID, moved: moved, oldOK: true, newOK: true, oldN: na, newN: nb})
 			}
@@ -924,12 +1089,17 @@ func findCandidates(va, vb *VersionView, rangesA, rangesB []posRange, shared boo
 }
 
 type diffResult struct {
-	kind uint8
-	data []byte
+	kind   uint8
+	worker uint8
+	off    uint32
+	ln     uint32
 }
 
 type diffWorkerState struct {
+	workerIdx                        uint8
 	bufA, bufB, out, scratch, fields []byte
+	pathScratch                      []byte
+	arena                            []byte
 	rfA, rfB                         []rawField
 	pCacheA, pCacheB                 map[uint32][]byte
 }
@@ -1002,6 +1172,21 @@ func (ws *diffWorkerState) eval(c *candItem, va, vb *VersionView, fa, fb *mmapFi
 				if bytes.Equal(uRaw, vRaw) {
 					continue
 				}
+				// Fast path for differing simple JSON strings or canonical integers (zero pyVal allocations).
+				if (isSimpleJSONString(uRaw) && isSimpleJSONString(vRaw)) || (isSimpleJSONInt(uRaw) && isSimpleJSONInt(vRaw)) {
+					anyCanonicalDiff = true
+					if !first {
+						ws.fields = append(ws.fields, ',')
+					}
+					first = false
+					ws.fields = appendJSONStringBytes(ws.fields, key)
+					ws.fields = append(ws.fields, ':', '[')
+					ws.fields = appendBriefRaw(ws.fields, uRaw)
+					ws.fields = append(ws.fields, ',')
+					ws.fields = appendBriefRaw(ws.fields, vRaw)
+					ws.fields = append(ws.fields, ']')
+					continue
+				}
 			}
 			var uv, vv pyVal
 			if inU {
@@ -1033,7 +1218,7 @@ func (ws *diffWorkerState) eval(c *candItem, va, vb *VersionView, fa, fb *mmapFi
 				ws.fields = append(ws.fields, ',')
 			}
 			first = false
-			ws.fields = appendJSONString(ws.fields, string(key))
+			ws.fields = appendJSONStringBytes(ws.fields, key)
 			ws.fields = append(ws.fields, ':', '[')
 			ws.fields, ws.scratch = appendBrief(ws.fields, &uv, ws.scratch)
 			ws.fields = append(ws.fields, ',')
@@ -1050,13 +1235,13 @@ func (ws *diffWorkerState) eval(c *candItem, va, vb *VersionView, fa, fb *mmapFi
 	ws.out = ws.out[:0]
 	ws.out = append(ws.out, `{"after":`...)
 	if c.newOK {
-		ws.out = appendSummary(ws.out, vb, &c.newN, ws.pCacheB)
+		ws.out, ws.pathScratch = appendSummary(ws.out, vb, &c.newN, ws.pCacheB, ws.pathScratch)
 	} else {
 		ws.out = append(ws.out, "null"...)
 	}
 	ws.out = append(ws.out, `,"before":`...)
 	if c.oldOK {
-		ws.out = appendSummary(ws.out, va, &c.oldN, ws.pCacheA)
+		ws.out, ws.pathScratch = appendSummary(ws.out, va, &c.oldN, ws.pCacheA, ws.pathScratch)
 	} else {
 		ws.out = append(ws.out, "null"...)
 	}
@@ -1068,12 +1253,12 @@ func (ws *diffWorkerState) eval(c *candItem, va, vb *VersionView, fa, fb *mmapFi
 		ws.out = append(ws.out, ws.fields...)
 	}
 	ws.out = append(ws.out, `,"id":`...)
-	ws.out = appendJSONString(ws.out, c.id)
+	ws.out = appendJSONStringBytes(ws.out, c.id)
 	ws.out = append(ws.out, '}')
 
-	cp := make([]byte, len(ws.out))
-	copy(cp, ws.out)
-	return diffResult{kind: kind, data: cp}, nil
+	off := uint32(len(ws.arena))
+	ws.arena = append(ws.arena, ws.out...)
+	return diffResult{kind: kind, worker: ws.workerIdx, off: off, ln: uint32(len(ws.out))}, nil
 }
 
 type diffParams struct {
@@ -1139,10 +1324,15 @@ func execDiff(p diffParams) (map[string]any, int, error) {
 	if workers > 2 {
 		workers = 2
 	}
+	var arenas [2][]byte
 	if len(cands) < 128 || workers <= 1 {
 		ws := &diffWorkerState{
-			pCacheA: make(map[uint32][]byte, 256),
-			pCacheB: make(map[uint32][]byte, 256),
+			workerIdx: 0,
+			arena:     make([]byte, 0, len(cands)*384+1024),
+			rfA:       make([]rawField, 0, 32),
+			rfB:       make([]rawField, 0, 32),
+			pCacheA:   make(map[uint32][]byte, 256),
+			pCacheB:   make(map[uint32][]byte, 256),
 		}
 		for i := range cands {
 			r, err := ws.eval(&cands[i], va, vb, fa, fb)
@@ -1151,6 +1341,7 @@ func execDiff(p diffParams) (map[string]any, int, error) {
 			}
 			results[i] = r
 		}
+		arenas[0] = ws.arena
 	} else {
 		var wg sync.WaitGroup
 		var firstErr error
@@ -1166,11 +1357,15 @@ func execDiff(p diffParams) (map[string]any, int, error) {
 				continue
 			}
 			wg.Add(1)
-			go func(lo, hi int) {
+			go func(wIdx, lo, hi int) {
 				defer wg.Done()
 				ws := &diffWorkerState{
-					pCacheA: make(map[uint32][]byte, 256),
-					pCacheB: make(map[uint32][]byte, 256),
+					workerIdx: uint8(wIdx),
+					arena:     make([]byte, 0, (hi-lo)*384+1024),
+					rfA:       make([]rawField, 0, 32),
+					rfB:       make([]rawField, 0, 32),
+					pCacheA:   make(map[uint32][]byte, 256),
+					pCacheB:   make(map[uint32][]byte, 256),
 				}
 				for i := lo; i < hi; i++ {
 					r, e := ws.eval(&cands[i], va, vb, fa, fb)
@@ -1184,7 +1379,8 @@ func execDiff(p diffParams) (map[string]any, int, error) {
 					}
 					results[i] = r
 				}
-			}(lo, hi)
+				arenas[wIdx] = ws.arena
+			}(w, lo, hi)
 		}
 		wg.Wait()
 		if firstErr != nil {
@@ -1223,7 +1419,7 @@ func execDiff(p diffParams) (map[string]any, int, error) {
 			}
 			seq++
 			vals[0] = svNull()
-			vals[1] = svBlob(r.data)
+			vals[1] = svBlob(arenas[r.worker][r.off : r.off+r.ln])
 			recBuf = encodeSQLRecord(recBuf, vals[:])
 			return seq, recBuf, true
 		}

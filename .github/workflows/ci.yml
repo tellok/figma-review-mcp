@@ -79,7 +79,7 @@ jobs:
           elif git cat-file -e "HEAD~1^{commit}" 2>/dev/null && git ls-tree --name-only HEAD~1 snapshot/scanner/main.go | grep -q main.go; then
             BASE_REF="$(git rev-parse HEAD~1)"
           else
-            BASE_REF="e74ae4ce474a7f609718140ae0d17ab8968992ce"
+            BASE_REF="3b5d95134251eeba19c89a23eae3b631486dda8c"
           fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
             ROUNDS=4

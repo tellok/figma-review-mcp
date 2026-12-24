@@ -1835,5 +1835,474 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
             ref_jsonl_sha,
         )
 
+    def test_partial_mirror_cleanup_transient_errors_and_concurrency(self):
+        """Regression for P1: transient EIO/EACCES/EMFILE during cleanup or read must never
+        delete a valid generation or expose partially mirrored mixed top-level files."""
+        import concurrent.futures
+        import errno
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import textwrap
+        import threading
+
+        def make_100_text_doc(v2_text):
+            return {
+                "id": "0:0",
+                "name": "doc",
+                "type": "DOCUMENT",
+                "children": [
+                    {
+                        "id": str(i),
+                        "type": "TEXT",
+                        "name": str(i),
+                        "characters": v2_text if i == 2 else str(i),
+                    }
+                    for i in range(100)
+                ],
+            }
+
+        def read_node_chars(vdir, nid):
+            with (
+                contextlib.closing(engine.connect(vdir)) as db,
+                (vdir / "file.json").open("rb") as raw,
+            ):
+                row = db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+                return engine.attributes(raw, row)["characters"]
+
+        def build_legacy_pair(parent):
+            parent.mkdir(parents=True, exist_ok=True)
+            v100 = parent / "100"
+            v101 = parent / "101"
+            v100.mkdir()
+            v101.mkdir()
+            (v100 / "file.json").write_bytes(
+                engine.encode({"document": make_100_text_doc("A longer value"), "version": "100"})
+            )
+            (v101 / "file.json").write_bytes(
+                engine.encode({"document": make_100_text_doc("B"), "version": "101"})
+            )
+            with contextlib.closing(sqlite3.connect(v100 / "index.db")) as db:
+                info100 = engine.index_file(v100 / "file.json", db, "100")
+            (v100 / "info.json").write_bytes(engine.encode(info100))
+            os.link(v100 / "index.db", v101 / "index.db")
+            with (
+                contextlib.closing(sqlite3.connect(v100 / "index.db")) as base_db,
+                contextlib.closing(sqlite3.connect(v101 / "delta.db")) as dlt_db,
+            ):
+                info101 = engine.index_file(v101 / "file.json", dlt_db, "101", base_db)
+            (v101 / "info.json").write_bytes(engine.encode(info101))
+            self.assertTrue((v100 / "index.db").samefile(v101 / "index.db"))
+            return v100, v101
+
+        def build_v2_base_103(parent):
+            sep = parent / "sep" / "103"
+            sep.mkdir(parents=True, exist_ok=True)
+            (sep / "file.json").write_bytes(
+                engine.encode({"document": make_100_text_doc("B"), "version": "103"})
+            )
+            info = engine.build_index(sep, "103")
+            (sep / "info.json").write_bytes(engine.encode(info))
+            dst = parent / "103"
+            sep.rename(dst)
+            return dst
+
+        helper = self.root / "partial_kill_helper.py"
+        helper.write_text(
+            textwrap.dedent(
+                f"""
+                import errno, os, sys
+                from pathlib import Path
+                from unittest.mock import patch
+                sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+                import engine
+
+                b = Path(sys.argv[1])
+                mode = sys.argv[2]
+                orig = os.replace
+
+                def hook(src, dst):
+                    if mode == "partial" and dst == b / "index.db":
+                        orig(src, dst)
+                        os.kill(os.getpid(), 9)
+                    if mode == "mixed" and dst == b / "index.db":
+                        raise OSError(errno.ENOSPC, "ENOSPC")
+                    orig(src, dst)
+                    if mode == "mixed" and dst == b / "delta.db":
+                        os.kill(os.getpid(), 9)
+
+                with patch.object(os, "replace", hook):
+                    engine.upgrade_version_dir(b)
+                """
+            )
+        )
+
+        # 1. Partial mirror SIGKILL (both orders) + transient EIO / EMFILE on index.gen and gen_dir validation.
+        for kill_mode, check_nid, check_val in (
+            ("partial", "3", "3"),
+            ("mixed", "2", "B"),
+        ):
+            for err_no, target in (
+                (errno.EIO, "ptr"),
+                (errno.EMFILE, "ptr"),
+                (errno.EIO, "gen_idx"),
+            ):
+                case_dir = self.root / f"pm_{kill_mode}_{err_no}_{target}"
+                _, leg101 = build_legacy_pair(case_dir / "leg")
+                work = case_dir / "work"
+                work.mkdir()
+                b = work / "101"
+                shutil.copytree(leg101, b, copy_function=os.link)
+                a = build_v2_base_103(work)
+
+                proc = subprocess.run(
+                    [sys.executable, str(helper), str(b), kill_mode],
+                    env=os.environ.copy(),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, -9)
+                ptr = b / engine.INDEX_GEN_FILE
+                self.assertTrue(ptr.is_file())
+                self.assertTrue((b / engine._MIRROR_STATE_FILE).is_file())
+
+                # First read & compare immediately after SIGKILL (auto-migrate off).
+                with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                    self.assertEqual(read_node_chars(b, check_nid), check_val)
+                    c = engine.compare(a, b, work / "c1.db")
+                    self.assertEqual((c["modified"], c["added"], c["removed"]), (0, 0, 0))
+
+                if target == "ptr":
+                    orig_read = Path.read_bytes
+
+                    def fail_ptr(self_p):
+                        if self_p == ptr:
+                            raise OSError(err_no, "simulated ptr err")
+                        return orig_read(self_p)
+
+                    patcher = patch.object(Path, "read_bytes", fail_ptr)
+                else:
+                    orig_magic = engine._read_magic_strict
+
+                    def fail_gen(p, size=8):
+                        if p.name == "index.idx" and p.parent.name.startswith(engine._GEN_DIR_PREFIX):
+                            return None, OSError(err_no, "simulated gen err")
+                        return orig_magic(p, size)
+
+                    patcher = patch.object(engine, "_read_magic_strict", fail_gen)
+
+                with patcher:
+                    # Cleanup must preserve index.gen and active .idxgen.* on transient error.
+                    self.assertEqual(engine.cleanup_upgrade_temps(b), 0)
+                    # Readers must fail explicitly with OSError rather than silently reading mixed top-level.
+                    with self.assertRaises(OSError):
+                        engine.connect(b)
+                    with self.assertRaises(OSError):
+                        engine.active_index_dir(b)
+                    self.assertFalse(engine.needs_upgrade(b))
+
+                # Once transient error clears: pointer & generation are still intact, immediate read works with NO retry.
+                self.assertTrue(ptr.is_file())
+                self.assertEqual(len(list(b.glob(".idxgen.*"))), 1)
+                with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                    self.assertEqual(read_node_chars(b, check_nid), check_val)
+                    c2 = engine.compare(a, b, work / "c2.db")
+                    self.assertEqual((c2["modified"], c2["added"], c2["removed"]), (0, 0, 0))
+
+                # Subsequent cleanup / alreadyCurrent completes mirroring and removes .mirror.active.
+                retry = engine.upgrade_version_dir(b)
+                self.assertEqual(retry, {"upgraded": False, "alreadyCurrent": True})
+                self.assertFalse((b / engine._MIRROR_STATE_FILE).exists())
+                self.assertTrue((b / "index.db").samefile(a / "index.db"))
+                self.assertTrue((b / "index.idx").samefile(a / "index.idx"))
+
+        # 2. Real Linux chmod 000 EACCES test (non-root): both Python and Go must refuse mixed fallback.
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            perm_dir = self.root / "pm_real_eacces"
+            _, leg101 = build_legacy_pair(perm_dir / "leg")
+            work = perm_dir / "work"
+            work.mkdir()
+            b = work / "101"
+            shutil.copytree(leg101, b, copy_function=os.link)
+            a = build_v2_base_103(work)
+            proc = subprocess.run(
+                [sys.executable, str(helper), str(b), "partial"],
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, -9)
+            ptr = b / engine.INDEX_GEN_FILE
+            ptr.chmod(0)
+            try:
+                self.assertEqual(engine.cleanup_upgrade_temps(b), 0)
+                self.assertTrue(ptr.exists())
+                with self.assertRaises(PermissionError):
+                    engine.connect(b)
+                # Direct Go figscan diff call must also reject unreadable index.gen (never mix top-level).
+                ok, _, _, err = engine._figscan_call(
+                    "diff", {"a": str(a), "b": str(b), "out": str(work / "go_err.db"), "ids": []}
+                )
+                self.assertFalse(ok, f"Go diff unexpectedly succeeded under chmod 000: {err}")
+            finally:
+                ptr.chmod(0o600)
+            with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
+                self.assertEqual(read_node_chars(b, "3"), "3")
+                c3 = engine.compare(a, b, work / "c3.db")
+                self.assertEqual((c3["modified"], c3["added"], c3["removed"]), (0, 0, 0))
+            self.assertEqual(engine.upgrade_version_dir(b), {"upgraded": False, "alreadyCurrent": True})
+            self.assertFalse((b / engine._MIRROR_STATE_FILE).exists())
+
+        # 3. Corrupt index.gen with .mirror.active must NOT prune valid .idxgen.* or serve mixed top-level;
+        #    corrupt index.gen with clean untouched legacy top-level IS safely discarded.
+        corrupt_mixed = self.root / "pm_corrupt_mixed"
+        _, leg101 = build_legacy_pair(corrupt_mixed / "leg")
+        work = corrupt_mixed / "work"
+        work.mkdir()
+        b = work / "101"
+        shutil.copytree(leg101, b, copy_function=os.link)
+        a = build_v2_base_103(work)
+        proc = subprocess.run(
+            [sys.executable, str(helper), str(b), "partial"],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, -9)
+        (b / engine.INDEX_GEN_FILE).write_bytes(b"{corrupt")
+        self.assertEqual(engine.cleanup_upgrade_temps(b), 0)
+        self.assertEqual(len(list(b.glob(".idxgen.*"))), 1)
+        with self.assertRaises(OSError):
+            engine.connect(b)
+
+        corrupt_clean = self.root / "pm_corrupt_clean"
+        _, clean101 = build_legacy_pair(corrupt_clean)
+        (clean101 / engine.INDEX_GEN_FILE).write_bytes(b"{corrupt")
+        stale_dead = clean101 / f"{engine._GEN_DIR_PREFIX}1.99999999.1"
+        stale_dead.mkdir()
+        # Live foreign PID directory (PID 1 is always alive on Linux or parent PID) must NOT be pruned.
+        live_foreign_pid = os.getppid()
+        live_gen = clean101 / f"{engine._GEN_DIR_PREFIX}2.{live_foreign_pid}.1"
+        live_gen.mkdir()
+        removed = engine.cleanup_upgrade_temps(clean101)
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse((clean101 / engine.INDEX_GEN_FILE).exists())
+        self.assertFalse(stale_dead.exists())
+        if live_foreign_pid != os.getpid():
+            self.assertTrue(live_gen.exists())
+            shutil.rmtree(live_gen)
+        self.assertEqual(read_node_chars(clean101, "2"), "B")
+
+        # 4. Concurrent cleanup_upgrade_temps vs upgrade_version_dir must never race or delete in-flight staging.
+        race_dir = self.root / "pm_cleanup_race"
+        v100, v101 = build_legacy_pair(race_dir)
+        stop_clean = threading.Event()
+        clean_errors = []
+
+        def cleaner():
+            try:
+                while not stop_clean.is_set():
+                    engine.cleanup_upgrade_temps(v100)
+                    engine.cleanup_upgrade_temps(v101)
+            except Exception as exc:  # noqa: BLE001
+                clean_errors.append(repr(exc))
+
+        t = threading.Thread(target=cleaner)
+        t.start()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                r0 = list(pool.map(lambda _: engine.upgrade_version_dir(v100), range(4)))
+                r1 = list(pool.map(lambda _: engine.upgrade_version_dir(v101), range(4)))
+            self.assertEqual(sum(1 for r in r0 if r.get("upgraded")), 1)
+            self.assertEqual(sum(1 for r in r1 if r.get("upgraded")), 1)
+        finally:
+            stop_clean.set()
+            t.join(timeout=5)
+        self.assertEqual(clean_errors, [])
+        self.assertEqual(read_node_chars(v101, "2"), "B")
+        self.assertEqual(read_node_chars(v101, "3"), "3")
+
+    def test_metadata_atomic_commit_and_crash_recovery_all_modes(self):
+        """Regression for P2: index.gen commit followed by SIGKILL/ENOSPC/EIO before top-level
+        info.json update must keep metadata consistent across full, sparse, and structural modes
+        while preserving business fields and directory mtime."""
+        import errno
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import textwrap
+        import time
+
+        def make_doc(edit_text=None, extra_child=False):
+            children = [
+                {
+                    "id": str(i),
+                    "type": "TEXT",
+                    "name": str(i),
+                    "characters": edit_text if (edit_text is not None and i == 2) else str(i),
+                }
+                for i in range(100)
+            ]
+            if extra_child:
+                children.append({"id": "999", "type": "TEXT", "name": "added", "characters": "new"})
+            return {"id": "0:0", "name": "doc", "type": "DOCUMENT", "children": children}
+
+        kill_after_commit = self.root / "meta_kill_helper.py"
+        kill_after_commit.write_text(
+            textwrap.dedent(
+                f"""
+                import os, sys
+                from pathlib import Path
+                from unittest.mock import patch
+                sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+                import engine
+
+                target = Path(sys.argv[1])
+                orig = os.replace
+
+                def hook(src, dst):
+                    orig(src, dst)
+                    if dst == target / engine.INDEX_GEN_FILE:
+                        os.kill(os.getpid(), 9)
+
+                with patch.object(os, "replace", hook):
+                    engine.upgrade_version_dir(target)
+                """
+            )
+        )
+
+        # Build a legacy full (100), legacy sparse delta (101), and legacy structural delta (102).
+        src_root = self.root / "meta_src"
+        src_root.mkdir()
+        d100 = src_root / "100"
+        d101 = src_root / "101"
+        d102 = src_root / "102"
+        for d in (d100, d101, d102):
+            d.mkdir()
+        (d100 / "file.json").write_bytes(
+            engine.encode({"document": make_doc("A longer value"), "version": "100"})
+        )
+        (d101 / "file.json").write_bytes(
+            engine.encode({"document": make_doc("B"), "version": "101"})
+        )
+        (d102 / "file.json").write_bytes(
+            engine.encode({"document": make_doc("B", extra_child=True), "version": "102"})
+        )
+        biz_meta = {
+            "downloadMs": 42,
+            "indexMs": 17,
+            "sha256": "a" * 64,
+            "bytes": 12345,
+            "geometry": False,
+            "customTag": "keep-me",
+        }
+        with contextlib.closing(sqlite3.connect(d100 / "index.db")) as db:
+            i100 = dict(biz_meta, **engine.index_file(d100 / "file.json", db, "100"))
+        (d100 / "info.json").write_bytes(engine.encode(i100))
+
+        for ver, ddir in (("101", d101), ("102", d102)):
+            os.link(d100 / "index.db", ddir / "index.db")
+            with (
+                contextlib.closing(sqlite3.connect(d100 / "index.db")) as base_db,
+                contextlib.closing(sqlite3.connect(ddir / "delta.db")) as dlt_db,
+            ):
+                info = dict(biz_meta, **engine.index_file(ddir / "file.json", dlt_db, ver, base_db))
+            (ddir / "info.json").write_bytes(engine.encode(info))
+
+        # Case A (full): isolated legacy sparse delta 101 with NO v2 base -> upgrades to full, SIGKILL right after index.gen!
+        # Case B (sparse): legacy sparse delta 101 with v2 full base 100 -> upgrades to sparse, SIGKILL right after index.gen!
+        # Case C (structural): legacy structural delta 102 with v2 full base 100 -> upgrades to structural, SIGKILL right after index.gen!
+        for mode_name, src_dir, with_base, expected_mode, expected_nodes, expect_delta in (
+            ("full", d101, False, "full", 101, False),
+            ("sparse", d101, True, "sparse", 101, True),
+            ("structural", d102, True, "structural", 102, True),
+        ):
+            w = self.root / f"meta_case_{mode_name}"
+            w.mkdir()
+            if with_base:
+                base_v2 = w / "100"
+                shutil.copytree(d100, base_v2, copy_function=os.link)
+                up0 = engine.upgrade_version_dir(base_v2)
+                self.assertTrue(up0.get("upgraded"))
+            target = w / src_dir.name
+            shutil.copytree(src_dir, target, copy_function=os.link)
+            # Pin an older mtime so we can verify recovery does NOT distort TTL/mtime.
+            old_ts = int((time.time() - 86400) * 1e9)
+            os.utime(target, ns=(old_ts, old_ts))
+
+            proc = subprocess.run(
+                [sys.executable, str(kill_after_commit), str(target)],
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, -9)
+            self.assertTrue((target / engine.INDEX_GEN_FILE).is_file())
+            self.assertEqual((engine.active_index_dir(target) / "delta.db").exists(), expect_delta)
+
+            # Immediately after SIGKILL (before cleanup), read_version_info is ALREADY consistent!
+            live_info = engine.read_version_info(target)
+            self.assertEqual(live_info["indexMode"], expected_mode)
+            self.assertEqual(live_info["indexFormat"], engine.INDEX_FORMAT_VERSION)
+            self.assertEqual(live_info["nodes"], expected_nodes)
+            for k, v in biz_meta.items():
+                self.assertEqual(live_info[k], v)
+
+            # Simulate ENOSPC / EIO / EACCES while syncing top-level info.json -> must not crash or corrupt.
+            orig_replace = os.replace
+            for err_no in (errno.ENOSPC, errno.EIO, errno.EACCES):
+                def fail_info(s, d, e=err_no):
+                    if Path(d) == target / "info.json":
+                        raise OSError(e, "simulated info.json error")
+                    return orig_replace(s, d)
+
+                with patch.object(os, "replace", fail_info):
+                    engine.cleanup_upgrade_temps(target)
+                # Generation metadata stays intact even when top-level info.json update fails.
+                self.assertEqual(engine.read_version_info(target)["indexMode"], expected_mode)
+
+            # Pin old mtime again before clean recovery and verify cleanup repairs top-level info.json
+            # WITHOUT changing directory mtime!
+            os.utime(target, ns=(old_ts, old_ts))
+            engine.cleanup_upgrade_temps(target)
+            self.assertEqual(target.stat().st_mtime_ns, old_ts)
+
+            top_info = json.loads((target / "info.json").read_bytes().decode())
+            self.assertEqual(top_info["indexMode"], expected_mode)
+            self.assertEqual(top_info["indexFormat"], engine.INDEX_FORMAT_VERSION)
+            self.assertEqual(top_info["nodes"], expected_nodes)
+            self.assertEqual(len(top_info["pages"]), expected_nodes - 1)
+            for k, v in biz_meta.items():
+                self.assertEqual(top_info[k], v)
+
+            # alreadyCurrent path also succeeds cleanly and preserves mtime.
+            retry = engine.upgrade_version_dir(target)
+            self.assertEqual(retry, {"upgraded": False, "alreadyCurrent": True})
+            self.assertEqual(target.stat().st_mtime_ns, old_ts)
+
+            # Also verify fallback metadata reconstruction when gen_dir/info.json is absent
+            # (e.g. a generation committed by an earlier build) and top-level info.json is stale!
+            gen_dir = engine.active_index_dir(target)
+            (gen_dir / "info.json").unlink(missing_ok=True)
+            stale_mode = "sparse" if expected_mode == "full" else "full"
+            stale = dict(top_info, indexMode=stale_mode, indexFormat=1, nodes=1)
+            (target / "info.json").write_bytes(engine.encode(stale))
+            os.utime(target, ns=(old_ts, old_ts))
+            engine.cleanup_upgrade_temps(target)
+            self.assertEqual(target.stat().st_mtime_ns, old_ts)
+            repaired = json.loads((target / "info.json").read_bytes().decode())
+            self.assertEqual(repaired["indexMode"], expected_mode)
+            self.assertEqual(repaired["indexFormat"], engine.INDEX_FORMAT_VERSION)
+            self.assertEqual(repaired["nodes"], expected_nodes)
+            for k, v in biz_meta.items():
+                self.assertEqual(repaired[k], v)
+
+
 
 

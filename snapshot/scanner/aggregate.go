@@ -39,29 +39,33 @@ func parseSummaryInto(p *pyParser, outName, outType *string, outPath *[][2]strin
 			p.pos++
 			return true, nil
 		}
-		k, err := p.parseStr()
+		kb, err := p.parseStrBytes()
 		if err != nil {
 			return false, err
 		}
 		p.skipWS()
 		p.pos++ // ':'
 		p.skipWS()
-		switch k {
+		switch string(kb) {
 		case "name":
-			s, err := p.parseStr()
-			if err != nil {
-				return false, err
-			}
 			if outName != nil {
+				s, err := p.parseStr()
+				if err != nil {
+					return false, err
+				}
 				*outName = s
+			} else if err := p.skipRawVal(); err != nil {
+				return false, err
 			}
 		case "type":
-			s, err := p.parseStr()
-			if err != nil {
-				return false, err
-			}
 			if outType != nil {
+				s, err := p.parseStr()
+				if err != nil {
+					return false, err
+				}
 				*outType = s
+			} else if err := p.skipRawVal(); err != nil {
+				return false, err
 			}
 		case "path":
 			if p.b[p.pos] != '[' {
@@ -132,14 +136,14 @@ func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) err
 		if p.pos < len(raw) && raw[p.pos] == '}' {
 			break
 		}
-		k, err := p.parseStr()
+		kb, err := p.parseStrBytes()
 		if err != nil {
 			return err
 		}
 		p.skipWS()
 		p.pos++ // ':'
 		p.skipWS()
-		switch k {
+		switch string(kb) {
 		case "after":
 			ok, err := parseSummaryInto(&p, &aName, &aType, &m.afterPath)
 			if err != nil {
@@ -191,6 +195,161 @@ func parseChangeRowFast(raw []byte, m *parsedChangeMeta, needBothPaths bool) err
 	return nil
 }
 
+func bytesInSlice(target []byte, list [][]byte) bool {
+	for _, s := range list {
+		if bytes.Equal(target, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func summaryPathMatches(p *pyParser, selBytes [][]byte) (bool, error) {
+	p.skipWS()
+	if p.pos < len(p.b) && p.b[p.pos] == 'n' {
+		p.pos += 4
+		return false, nil
+	}
+	if p.pos >= len(p.b) || p.b[p.pos] != '{' {
+		return false, errors.New("expected {")
+	}
+	p.pos++
+	matched := false
+	for {
+		p.skipWS()
+		if p.pos < len(p.b) && p.b[p.pos] == '}' {
+			p.pos++
+			return matched, nil
+		}
+		kb, err := p.parseStrBytes()
+		if err != nil {
+			return false, err
+		}
+		p.skipWS()
+		p.pos++ // ':'
+		p.skipWS()
+		if !matched && string(kb) == "path" {
+			if p.b[p.pos] != '[' {
+				return false, errors.New("expected [")
+			}
+			p.pos++
+			for {
+				p.skipWS()
+				if p.b[p.pos] == ']' {
+					p.pos++
+					break
+				}
+				if p.b[p.pos] != '[' {
+					return false, errors.New("expected [")
+				}
+				p.pos++
+				p.skipWS()
+				pid, err := p.parseStrBytes()
+				if err != nil {
+					return false, err
+				}
+				if bytesInSlice(pid, selBytes) {
+					matched = true
+				}
+				p.skipWS()
+				p.pos++ // ','
+				p.skipWS()
+				if err := p.skipRawVal(); err != nil {
+					return false, err
+				}
+				p.skipWS()
+				p.pos++ // ']'
+				p.skipWS()
+				if p.b[p.pos] == ',' {
+					p.pos++
+				}
+			}
+		} else {
+			if err := p.skipRawVal(); err != nil {
+				return false, err
+			}
+		}
+		p.skipWS()
+		if p.pos < len(p.b) && p.b[p.pos] == ',' {
+			p.pos++
+		}
+	}
+}
+
+// matchFilterRow checks whether a change JSON row matches any selected ID (node id or before/after path)
+// using zero heap allocations on unescaped JSON strings.
+func matchFilterRow(raw []byte, selBytes [][]byte) (uint8, bool, error) {
+	p := pyParser{b: raw}
+	p.skipWS()
+	if p.pos >= len(raw) || raw[p.pos] != '{' {
+		return 0, false, errors.New("expected {")
+	}
+	p.pos++
+	var kind uint8
+	matched := false
+	for {
+		p.skipWS()
+		if p.pos < len(raw) && raw[p.pos] == '}' {
+			break
+		}
+		kb, err := p.parseStrBytes()
+		if err != nil {
+			return 0, false, err
+		}
+		p.skipWS()
+		p.pos++ // ':'
+		p.skipWS()
+		switch string(kb) {
+		case "after", "before":
+			if !matched {
+				m, err := summaryPathMatches(&p, selBytes)
+				if err != nil {
+					return 0, false, err
+				}
+				if m {
+					matched = true
+				}
+			} else if err := p.skipRawVal(); err != nil {
+				return 0, false, err
+			}
+		case "change":
+			cb, err := p.parseStrBytes()
+			if err != nil {
+				return 0, false, err
+			}
+			switch string(cb) {
+			case "added":
+				kind = 1
+			case "removed":
+				kind = 2
+			case "modified":
+				kind = 3
+			}
+		case "id":
+			if !matched {
+				idb, err := p.parseStrBytes()
+				if err != nil {
+					return 0, false, err
+				}
+				if bytesInSlice(idb, selBytes) {
+					matched = true
+				}
+			} else if err := p.skipRawVal(); err != nil {
+				return 0, false, err
+			}
+		default:
+			if err := p.skipRawVal(); err != nil {
+				return 0, false, err
+			}
+		}
+		p.skipWS()
+		if p.pos < len(raw) && raw[p.pos] == ',' {
+			p.pos++
+		}
+	}
+	return kind, matched, nil
+}
+
 type filterParams struct {
 	DirA   string   `json:"a"`
 	DirB   string   `json:"b"`
@@ -224,18 +383,18 @@ func execFilter(p filterParams) (map[string]any, int, error) {
 		}
 		cov = []uint32{covA, covB}
 	}
-	sel := make(map[string]struct{}, len(p.IDs))
+	selBytes := make([][]byte, 0, len(p.IDs))
 	needles := make([][]byte, 0, len(p.IDs))
 	for _, id := range p.IDs {
 		if id != "" {
-			sel[id] = struct{}{}
+			selBytes = append(selBytes, []byte(id))
 			needles = append(needles, []byte(`"`+id+`"`))
 		}
 	}
 
-	var matched [][]byte
+	matchedArena := make([]byte, 0, 64<<10)
+	matchedSpans := make([][2]uint32, 0, 256)
 	var added, removed, modified int
-	var meta parsedChangeMeta
 	err := ReadChangesTable(p.Source, func(data []byte) error {
 		hit := false
 		for _, nd := range needles {
@@ -247,43 +406,24 @@ func execFilter(p filterParams) (map[string]any, int, error) {
 		if !hit {
 			return nil
 		}
-		if err := parseChangeRowFast(data, &meta, true); err != nil {
+		kind, ok, err := matchFilterRow(data, selBytes)
+		if err != nil {
 			return err
-		}
-		ok := false
-		if _, found := sel[meta.id]; found {
-			ok = true
-		}
-		if !ok {
-			for _, pt := range meta.beforePath {
-				if _, found := sel[pt[0]]; found {
-					ok = true
-					break
-				}
-			}
-		}
-		if !ok {
-			for _, pt := range meta.afterPath {
-				if _, found := sel[pt[0]]; found {
-					ok = true
-					break
-				}
-			}
 		}
 		if !ok {
 			return nil
 		}
-		switch meta.change {
-		case "added":
+		switch kind {
+		case 1:
 			added++
-		case "removed":
+		case 2:
 			removed++
-		case "modified":
+		case 3:
 			modified++
 		}
-		cp := make([]byte, len(data))
-		copy(cp, data)
-		matched = append(matched, cp)
+		off := uint32(len(matchedArena))
+		matchedArena = append(matchedArena, data...)
+		matchedSpans = append(matchedSpans, [2]uint32{off, uint32(len(data))})
 		return nil
 	})
 	if err != nil {
@@ -291,7 +431,7 @@ func execFilter(p filterParams) (map[string]any, int, error) {
 	}
 
 	var sw *sqlWriter
-	if len(matched) < 512 {
+	if len(matchedSpans) < 512 {
 		sw, err = newSmallSQLWriter(p.Out)
 	} else {
 		sw, err = newSQLWriter(p.Out)
@@ -303,13 +443,13 @@ func execFilter(p filterParams) (map[string]any, int, error) {
 	var recBuf []byte
 	var vals [2]sqlVal
 	if _, err := sw.WriteTable("changes", ddlChanges, func() (int64, []byte, bool) {
-		if idx >= len(matched) {
+		if idx >= len(matchedSpans) {
 			return 0, nil, false
 		}
-		d := matched[idx]
+		sp := matchedSpans[idx]
 		idx++
 		vals[0] = svNull()
-		vals[1] = svBlob(d)
+		vals[1] = svBlob(matchedArena[sp[0] : sp[0]+sp[1]])
 		recBuf = encodeSQLRecord(recBuf, vals[:])
 		return int64(idx), recBuf, true
 	}); err != nil {

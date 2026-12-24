@@ -94,6 +94,9 @@ func (b *BinaryIndex) IDBytes(n *NodeRec) []byte { return b.Strings[n.IDOff : n.
 func (b *BinaryIndex) NameStr(n *NodeRec) string {
 	return string(b.Strings[n.NameOff : n.NameOff+n.NameLen])
 }
+func (b *BinaryIndex) NameBytes(n *NodeRec) []byte {
+	return b.Strings[n.NameOff : n.NameOff+n.NameLen]
+}
 func (b *BinaryIndex) KindStr(n *NodeRec) string {
 	if int(n.KindIdx) < len(b.Kinds) {
 		return b.Kinds[n.KindIdx]
@@ -912,8 +915,8 @@ type ResolvedNode struct {
 	Pos          uint32
 	EndPos       uint32
 	Parent       uint32
-	ID           string
-	Name         string
+	ID           []byte
+	Name         []byte
 	Kind         string
 	Hash         []byte
 	Start        int64
@@ -935,46 +938,135 @@ type indexGenInfo struct {
 	HasDelta bool   `json:"hasDelta"`
 }
 
-func readIndexGen(dir string) (indexGenInfo, bool) {
+type genPtrState uint8
+
+const (
+	genPtrMissing genPtrState = iota
+	genPtrValid
+	genPtrCorrupt
+	genPtrUnreadable
+)
+
+const mirrorStateFile = ".mirror.active"
+
+func readIndexGen(dir string) (indexGenInfo, genPtrState, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "index.gen"))
 	if err != nil {
-		return indexGenInfo{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return indexGenInfo{}, genPtrMissing, nil
+		}
+		return indexGenInfo{}, genPtrUnreadable, err
 	}
 	var info indexGenInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
-		return indexGenInfo{}, false
+		return indexGenInfo{}, genPtrCorrupt, nil
 	}
-	if info.Format != 2 || !strings.HasPrefix(info.Dir, ".idxgen.") || strings.ContainsAny(info.Dir, `/\`) {
-		return indexGenInfo{}, false
+	if info.Format != 2 || !strings.HasPrefix(info.Dir, ".idxgen.") || strings.ContainsAny(info.Dir, `/\`) || strings.Contains(info.Dir, "..") {
+		return indexGenInfo{}, genPtrCorrupt, nil
 	}
-	return info, true
+	return info, genPtrValid, nil
 }
 
-func resolveIndexDir(dir string) (string, string, bool) {
-	if info, ok := readIndexGen(dir); ok {
-		cand := filepath.Join(dir, info.Dir)
-		if _, err := os.Stat(filepath.Join(cand, "index.idx")); err == nil {
-			if !info.HasDelta {
-				return cand, info.Dir, false
-			}
-			if _, err := os.Stat(filepath.Join(cand, "delta.idx")); err == nil {
-				return cand, info.Dir, true
-			}
-		}
+func checkMirrorAbsent(dir string) error {
+	_, err := os.Stat(filepath.Join(dir, mirrorStateFile))
+	if err == nil {
+		return errors.New("incomplete top-level index mirror")
 	}
-	_, err := os.Stat(filepath.Join(dir, "delta.idx"))
-	return dir, "", err == nil
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func validateTopLevelFallback(dir string) (bool, error) {
+	if err := checkMirrorAbsent(dir); err != nil {
+		return false, err
+	}
+	_, idxErr := os.Stat(filepath.Join(dir, "index.idx"))
+	if idxErr != nil {
+		return false, idxErr
+	}
+	_, dltDBErr := os.Stat(filepath.Join(dir, "delta.db"))
+	if dltDBErr != nil && !errors.Is(dltDBErr, os.ErrNotExist) {
+		return false, dltDBErr
+	}
+	hasDltDB := dltDBErr == nil
+	_, dltIdxErr := os.Stat(filepath.Join(dir, "delta.idx"))
+	if dltIdxErr != nil && !errors.Is(dltIdxErr, os.ErrNotExist) {
+		return false, dltIdxErr
+	}
+	hasDltIdx := dltIdxErr == nil
+	if hasDltDB != hasDltIdx {
+		return false, errors.New("mixed top-level delta index state")
+	}
+	return hasDltIdx, nil
+}
+
+func resolveIndexDir(dir string) (string, string, bool, error) {
+	info, st, err := readIndexGen(dir)
+	switch st {
+	case genPtrUnreadable:
+		return "", "", false, err
+	case genPtrValid:
+		cand := filepath.Join(dir, info.Dir)
+		_, idxErr := os.Stat(filepath.Join(cand, "index.idx"))
+		if idxErr == nil {
+			if !info.HasDelta {
+				_, dltErr := os.Stat(filepath.Join(cand, "delta.db"))
+				if errors.Is(dltErr, os.ErrNotExist) {
+					return cand, info.Dir, false, nil
+				}
+				if dltErr != nil {
+					return "", "", false, dltErr
+				}
+			} else {
+				_, dltErr := os.Stat(filepath.Join(cand, "delta.idx"))
+				if dltErr == nil {
+					return cand, info.Dir, true, nil
+				}
+				if !errors.Is(dltErr, os.ErrNotExist) {
+					return "", "", false, dltErr
+				}
+			}
+		} else if !errors.Is(idxErr, os.ErrNotExist) {
+			return "", "", false, idxErr
+		}
+		// Target generation confirmed incomplete/missing; only fall back if top-level is provably consistent.
+		hasDlt, fbErr := validateTopLevelFallback(dir)
+		if fbErr != nil {
+			return "", "", false, fbErr
+		}
+		return dir, "", hasDlt, nil
+	case genPtrCorrupt:
+		hasDlt, fbErr := validateTopLevelFallback(dir)
+		if fbErr != nil {
+			return "", "", false, fbErr
+		}
+		return dir, "", hasDlt, nil
+	default: // genPtrMissing
+		if err := checkMirrorAbsent(dir); err != nil {
+			return "", "", false, err
+		}
+		_, dltErr := os.Stat(filepath.Join(dir, "delta.idx"))
+		if dltErr != nil && !errors.Is(dltErr, os.ErrNotExist) {
+			return "", "", false, dltErr
+		}
+		return dir, "", dltErr == nil, nil
+	}
 }
 
 func OpenVersionViewCached(dir string) (*VersionView, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		idxDir, genBefore, hasDelta := resolveIndexDir(dir)
+		idxDir, genBefore, hasDelta, err := resolveIndexDir(dir)
+		if err != nil {
+			return nil, err
+		}
 		base, err := globalCache.GetBase(filepath.Join(idxDir, "index.idx"))
 		if err != nil {
 			lastErr = err
-			_, genNow, _ := resolveIndexDir(dir)
-			if genNow != genBefore {
+			_, genNow, _, rerr := resolveIndexDir(dir)
+			if rerr == nil && genNow != genBefore {
 				continue
 			}
 			return nil, err
@@ -984,14 +1076,17 @@ func OpenVersionViewCached(dir string) (*VersionView, error) {
 			delta, err = globalCache.GetDelta(filepath.Join(idxDir, "delta.idx"))
 			if err != nil {
 				lastErr = err
-				_, genNow, _ := resolveIndexDir(dir)
-				if genNow != genBefore {
+				_, genNow, _, rerr := resolveIndexDir(dir)
+				if rerr == nil && genNow != genBefore {
 					continue
 				}
 				return nil, err
 			}
 		}
-		_, genAfter, _ := resolveIndexDir(dir)
+		_, genAfter, _, err := resolveIndexDir(dir)
+		if err != nil {
+			return nil, err
+		}
 		if genAfter == genBefore {
 			return &VersionView{Base: base, Delta: delta}, nil
 		}
@@ -1003,72 +1098,78 @@ func OpenVersionViewCached(dir string) (*VersionView, error) {
 }
 
 func OpenVersionPairCached(dirA, dirB string) (*VersionView, *VersionView, bool, error) {
-	idxA, genA, hasDeltaA := resolveIndexDir(dirA)
-	idxB, genB, hasDeltaB := resolveIndexDir(dirB)
-	shared := sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(idxB, "index.idx"))
-	if shared && genA == "" && genB == "" {
-		base, err := globalCache.GetBase(filepath.Join(idxA, "index.idx"))
-		if err == nil {
-			var deltaA, deltaB *DeltaIndex
-			if hasDeltaA {
-				deltaA, err = globalCache.GetDelta(filepath.Join(idxA, "delta.idx"))
-			}
-			if err == nil && hasDeltaB {
-				deltaB, err = globalCache.GetDelta(filepath.Join(idxB, "delta.idx"))
-			}
-			if err == nil {
-				_, genA2, _ := resolveIndexDir(dirA)
-				_, genB2, _ := resolveIndexDir(dirB)
-				if genA2 == "" && genB2 == "" {
-					return &VersionView{Base: base, Delta: deltaA}, &VersionView{Base: base, Delta: deltaB}, true, nil
-				}
-			}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		idxA, genA, hasDeltaA, err := resolveIndexDir(dirA)
+		if err != nil {
+			return nil, nil, false, err
 		}
-	}
-	va, err := OpenVersionViewCached(dirA)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	idxA, _, _ = resolveIndexDir(dirA)
-	idxB, _, _ = resolveIndexDir(dirB)
-	shared = sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(idxB, "index.idx"))
-	if shared {
-		var lastErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			curB, genBefore, hasDeltaB := resolveIndexDir(dirB)
-			if !sameFile(filepath.Join(idxA, "index.idx"), filepath.Join(curB, "index.idx")) {
-				shared = false
-				break
-			}
-			var deltaB *DeltaIndex
-			if hasDeltaB {
-				deltaB, err = globalCache.GetDelta(filepath.Join(curB, "delta.idx"))
-				if err != nil {
-					lastErr = err
-					_, genNow, _ := resolveIndexDir(dirB)
-					if genNow != genBefore {
-						continue
-					}
-					return nil, nil, false, err
-				}
-			}
-			_, genAfter, _ := resolveIndexDir(dirB)
-			if genAfter == genBefore {
-				return va, &VersionView{Base: va.Base, Delta: deltaB}, true, nil
-			}
+		idxB, genB, hasDeltaB, err := resolveIndexDir(dirB)
+		if err != nil {
+			return nil, nil, false, err
 		}
+		pathIdxA := filepath.Join(idxA, "index.idx")
+		pathIdxB := filepath.Join(idxB, "index.idx")
+		shared := sameFile(pathIdxA, pathIdxB)
+
+		baseA, err := globalCache.GetBase(pathIdxA)
+		if err != nil {
+			lastErr = err
+			if _, gA2, _, rerr := resolveIndexDir(dirA); rerr == nil && gA2 != genA {
+				continue
+			}
+			return nil, nil, false, err
+		}
+		var baseB *BinaryIndex
 		if shared {
-			if lastErr != nil {
-				return nil, nil, false, lastErr
+			baseB = baseA
+		} else {
+			baseB, err = globalCache.GetBase(pathIdxB)
+			if err != nil {
+				lastErr = err
+				if _, gB2, _, rerr := resolveIndexDir(dirB); rerr == nil && gB2 != genB {
+					continue
+				}
+				return nil, nil, false, err
 			}
-			return nil, nil, false, errors.New("index generation changed concurrently")
+		}
+		var deltaA, deltaB *DeltaIndex
+		if hasDeltaA {
+			deltaA, err = globalCache.GetDelta(filepath.Join(idxA, "delta.idx"))
+			if err != nil {
+				lastErr = err
+				if _, gA2, _, rerr := resolveIndexDir(dirA); rerr == nil && gA2 != genA {
+					continue
+				}
+				return nil, nil, false, err
+			}
+		}
+		if hasDeltaB {
+			deltaB, err = globalCache.GetDelta(filepath.Join(idxB, "delta.idx"))
+			if err != nil {
+				lastErr = err
+				if _, gB2, _, rerr := resolveIndexDir(dirB); rerr == nil && gB2 != genB {
+					continue
+				}
+				return nil, nil, false, err
+			}
+		}
+		_, genA2, _, err := resolveIndexDir(dirA)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		_, genB2, _, err := resolveIndexDir(dirB)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if genA2 == genA && genB2 == genB {
+			return &VersionView{Base: baseA, Delta: deltaA}, &VersionView{Base: baseB, Delta: deltaB}, shared, nil
 		}
 	}
-	vb, err := OpenVersionViewCached(dirB)
-	if err != nil {
-		return nil, nil, false, err
+	if lastErr != nil {
+		return nil, nil, false, lastErr
 	}
-	return va, vb, false, nil
+	return nil, nil, false, errors.New("index generation changed concurrently")
 }
 
 func (v *VersionView) Count() uint32 {
@@ -1108,8 +1209,8 @@ func (v *VersionView) resolveFromBase(baseIdx int, pos, endpos, parent uint32, d
 		Pos:          pos,
 		EndPos:       endpos,
 		Parent:       parent,
-		ID:           v.Base.IDStr(n),
-		Name:         v.Base.NameStr(n),
+		ID:           v.Base.IDBytes(n),
+		Name:         v.Base.NameBytes(n),
 		Kind:         v.Base.KindStr(n),
 		Hash:         v.Base.HashAt(baseIdx),
 		Start:        n.Start,
@@ -1141,8 +1242,8 @@ func (v *VersionView) resolveFromOverride(ovIdx int) ResolvedNode {
 		Pos:          n.Pos,
 		EndPos:       n.EndPos,
 		Parent:       n.Parent,
-		ID:           string(v.Delta.Strings[n.IDOff : n.IDOff+n.IDLen]),
-		Name:         string(v.Delta.Strings[n.NameOff : n.NameOff+n.NameLen]),
+		ID:           v.Delta.Strings[n.IDOff : n.IDOff+n.IDLen],
+		Name:         v.Delta.Strings[n.NameOff : n.NameOff+n.NameLen],
 		Kind:         v.Delta.KindStr(n),
 		Hash:         v.Delta.HashAt(ovIdx),
 		Start:        n.Start,
@@ -1193,6 +1294,42 @@ func (v *VersionView) ByPos(pos uint32) (ResolvedNode, bool) {
 	return v.resolveFromBase(int(bpos-1), pos, uint32(int64(n.EndPos)+deltaPos), parent, s.Shift), true
 }
 
+func (v *VersionView) ByIDBytes(id []byte) (ResolvedNode, bool) {
+	if v.Delta == nil {
+		n := v.Base.LookupIDBytes(id)
+		if n == nil {
+			return ResolvedNode{}, false
+		}
+		return v.resolveFromBase(int(n.Pos-1), n.Pos, n.EndPos, n.Parent, 0), true
+	}
+	if idx, ok := v.Delta.byID[string(id)]; ok {
+		return v.resolveFromOverride(idx), true
+	}
+	n := v.Base.LookupIDBytes(id)
+	if n == nil {
+		return ResolvedNode{}, false
+	}
+	if v.Delta.Mode == 1 {
+		return v.resolveFromBase(int(n.Pos-1), n.Pos, n.EndPos, n.Parent, v.shiftForSparse(n.Pos)), true
+	}
+	sb := v.Delta.spansByBas
+	sp := v.Delta.Spans
+	i := sort.Search(len(sb), func(i int) bool { return sp[sb[i]].BasePos > n.Pos }) - 1
+	if i < 0 || n.Pos > sp[sb[i]].BaseEnd {
+		return ResolvedNode{}, false
+	}
+	s := &sp[sb[i]]
+	deltaPos := int64(s.Pos) - int64(s.BasePos)
+	pos := uint32(int64(n.Pos) + deltaPos)
+	var parent uint32
+	if n.Pos == s.BasePos {
+		parent = s.RootParent
+	} else {
+		parent = uint32(int64(n.Parent) + deltaPos)
+	}
+	return v.resolveFromBase(int(n.Pos-1), pos, uint32(int64(n.EndPos)+deltaPos), parent, s.Shift), true
+}
+
 func (v *VersionView) ByID(id string) (ResolvedNode, bool) {
 	if v.Delta == nil {
 		n := v.Base.LookupID(id)
@@ -1229,19 +1366,27 @@ func (v *VersionView) ByID(id string) (ResolvedNode, bool) {
 	return v.resolveFromBase(int(n.Pos-1), pos, uint32(int64(n.EndPos)+deltaPos), parent, s.Shift), true
 }
 
-func (v *VersionView) ParentID(parentPos uint32) (string, bool) {
+func (v *VersionView) ParentIDBytes(parentPos uint32) ([]byte, bool) {
 	if parentPos == 0 {
-		return "", false
+		return nil, false
 	}
 	if v.Delta == nil {
 		if int(parentPos) > len(v.Base.Nodes) {
-			return "", false
+			return nil, false
 		}
-		return v.Base.IDStr(&v.Base.Nodes[parentPos-1]), true
+		return v.Base.IDBytes(&v.Base.Nodes[parentPos-1]), true
 	}
 	p, ok := v.ByPos(parentPos)
 	if !ok {
-		return "", false
+		return nil, false
 	}
 	return p.ID, true
+}
+
+func (v *VersionView) ParentID(parentPos uint32) (string, bool) {
+	id, ok := v.ParentIDBytes(parentPos)
+	if !ok {
+		return "", false
+	}
+	return string(id), true
 }

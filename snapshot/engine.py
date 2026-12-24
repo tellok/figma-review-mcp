@@ -2,6 +2,7 @@
 
 import atexit
 import contextlib
+import errno
 import gzip
 import hashlib
 import json
@@ -9,6 +10,7 @@ import multiprocessing
 import os
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import threading
@@ -379,21 +381,50 @@ _UPGRADE_TMP_PREFIX = ".upgrade.tmp."
 _GEN_DIR_PREFIX = ".idxgen."
 _GEN_PTR_TMP_PREFIX = ".index.gen.tmp."
 _MIRROR_TMP_PREFIX = ".mirror."
+_MIRROR_STATE_FILE = ".mirror.active"
 _INFO_TMP_PREFIX = ".info.json.tmp."
 _upgrade_locks_guard = threading.Lock()
 _upgrade_locks = {}
+
+# Distinct generation states so transient I/O/permission errors never masquerade as missing/corrupt.
+_GEN_MISSING = "missing"
+_GEN_VALID = "valid"
+_GEN_PTR_UNREADABLE = "ptr_unreadable"
+_GEN_PTR_CORRUPT = "ptr_corrupt"
+_GEN_UNVERIFIABLE = "gen_unverifiable"
+_GEN_INVALID = "gen_invalid"
 
 
 def _auto_migrate_enabled():
     return os.environ.get("FIGMA_AUTO_MIGRATE", "1") != "0"
 
 
-def _read_magic(path, size=8):
+def _read_magic_strict(path, size=8):
+    """Return (bytes, None) if readable, (None, None) if absent, or (None, OSError) on I/O/perm error."""
     try:
         with path.open("rb") as f:
-            return f.read(size)
-    except OSError:
-        return b""
+            return f.read(size), None
+    except FileNotFoundError:
+        return None, None
+    except IsADirectoryError:
+        return b"", None
+    except OSError as exc:
+        return None, exc
+
+
+def _read_magic(path, size=8):
+    data, _ = _read_magic_strict(path, size)
+    return data if data is not None else b""
+
+
+def _stat_strict(path):
+    """Return (stat_result, None) if present, (None, None) if ENOENT, or (None, OSError) otherwise."""
+    try:
+        return os.stat(path), None
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, exc
 
 
 def _write_file_durable(path, data):
@@ -402,19 +433,84 @@ def _write_file_durable(path, data):
         f.flush()
 
 
-def _read_index_gen(path):
-    """Parse index.gen atomic pointer -> (gen_dir_name, has_delta) or None."""
+def _parse_pid_from_temp_name(name):
+    """Extract embedded PID from names ending in '.<pid>.<tid>' if present."""
+    parts = name.rsplit(".", 2)
+    if len(parts) == 3 and parts[1].isdecimal() and parts[2].isdecimal():
+        return int(parts[1])
+    return None
+
+
+def _pid_is_alive(pid):
+    if pid is None or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _validate_gen_dir_state(gen_dir, has_delta):
+    """Validate a generation directory -> (_GEN_VALID | _GEN_INVALID | _GEN_UNVERIFIABLE, err)."""
+    st_dir, err = _stat_strict(gen_dir)
+    if err is not None:
+        return _GEN_UNVERIFIABLE, err
+    if st_dir is None or not stat.S_ISDIR(st_dir.st_mode):
+        return _GEN_INVALID, None
+
+    st_db, err = _stat_strict(gen_dir / "index.db")
+    if err is not None:
+        return _GEN_UNVERIFIABLE, err
+    if st_db is None or not stat.S_ISREG(st_db.st_mode) or st_db.st_size <= 0:
+        return _GEN_INVALID, None
+
+    magic, err = _read_magic_strict(gen_dir / "index.idx")
+    if err is not None:
+        return _GEN_UNVERIFIABLE, err
+    if magic != IDX_MAGIC:
+        return _GEN_INVALID, None
+
+    st_dlt, err = _stat_strict(gen_dir / "delta.db")
+    if err is not None:
+        return _GEN_UNVERIFIABLE, err
+    if has_delta:
+        if st_dlt is None or not stat.S_ISREG(st_dlt.st_mode) or st_dlt.st_size <= 0:
+            return _GEN_INVALID, None
+        dmagic, err = _read_magic_strict(gen_dir / "delta.idx")
+        if err is not None:
+            return _GEN_UNVERIFIABLE, err
+        if dmagic != DLT_MAGIC:
+            return _GEN_INVALID, None
+    elif st_dlt is not None:
+        return _GEN_INVALID, None
+    return _GEN_VALID, None
+
+
+def _inspect_index_gen(path):
+    """Inspect index.gen and its target generation with explicit error states.
+
+    Returns (status, gen_name, has_delta, os_error).
+    """
     ptr = path / INDEX_GEN_FILE
     try:
         raw = ptr.read_bytes()
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return _GEN_MISSING, None, None, None
+    except OSError as exc:
+        return _GEN_PTR_UNREADABLE, None, None, exc
     try:
         meta = json.loads(raw.decode())
     except (ValueError, UnicodeDecodeError):
-        return None
+        return _GEN_PTR_CORRUPT, None, None, None
     if not isinstance(meta, dict):
-        return None
+        return _GEN_PTR_CORRUPT, None, None, None
     gen_name = meta.get("dir")
     has_delta = meta.get("hasDelta")
     if (
@@ -426,84 +522,375 @@ def _read_index_gen(path):
         or ".." in gen_name
         or not isinstance(has_delta, bool)
     ):
-        return None
-    return (gen_name, has_delta)
+        return _GEN_PTR_CORRUPT, None, None, None
+    gstate, gerr = _validate_gen_dir_state(path / gen_name, has_delta)
+    return gstate, gen_name, has_delta, gerr
+
+
+def _read_index_gen(path):
+    """Parse index.gen atomic pointer -> (gen_dir_name, has_delta) or None if absent/corrupt.
+
+    Raises OSError on transient/permission errors (EIO, EACCES, EMFILE, ...) so callers
+    never confuse an unreadable pointer with a missing pointer.
+    """
+    state, gen_name, has_delta, err = _inspect_index_gen(path)
+    if state == _GEN_VALID:
+        return (gen_name, has_delta)
+    if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+        raise err
+    return None
 
 
 def _gen_dir_valid(gen_dir, has_delta):
     """Verify a generation directory contains a complete, valid v2 index set."""
-    if not gen_dir.is_dir():
-        return False
-    idx_db = gen_dir / "index.db"
-    idx_bin = gen_dir / "index.idx"
-    try:
-        if not idx_db.is_file() or idx_db.stat().st_size <= 0:
-            return False
-    except OSError:
-        return False
-    if _read_magic(idx_bin) != IDX_MAGIC:
-        return False
-    dlt_db = gen_dir / "delta.db"
-    dlt_bin = gen_dir / "delta.idx"
-    if has_delta:
+    state, _ = _validate_gen_dir_state(gen_dir, has_delta)
+    return state == _GEN_VALID
+
+
+def _top_level_consistency(path, check_gens=False):
+    """Check whether top-level index files in path are self-consistent and safe to read.
+
+    Returns (kind, os_error) where kind is one of:
+      - 'v2': consistent top-level v2 index (with optional matching delta.db+delta.idx)
+      - 'legacy': consistent untouched legacy index.db (with optional legacy delta.db, no .idx)
+      - 'missing': no top-level index.db
+      - 'mixed': partially mirrored or mismatched index.db/index.idx/delta.db/delta.idx
+      - 'unverifiable': non-ENOENT OSError while inspecting files
+    """
+    st_mirror, err = _stat_strict(path / _MIRROR_STATE_FILE)
+    if err is not None:
+        return "unverifiable", err
+    if st_mirror is not None:
+        return "mixed", None
+
+    st_idx_db, err = _stat_strict(path / "index.db")
+    if err is not None:
+        return "unverifiable", err
+    if st_idx_db is None or not stat.S_ISREG(st_idx_db.st_mode) or st_idx_db.st_size <= 0:
+        return "missing", None
+
+    st_dlt_db, err = _stat_strict(path / "delta.db")
+    if err is not None:
+        return "unverifiable", err
+    has_dlt_db = st_dlt_db is not None and stat.S_ISREG(st_dlt_db.st_mode) and st_dlt_db.st_size > 0
+    if st_dlt_db is not None and not has_dlt_db:
+        return "mixed", None
+
+    idx_magic, err = _read_magic_strict(path / "index.idx")
+    if err is not None:
+        return "unverifiable", err
+    dlt_magic, err = _read_magic_strict(path / "delta.idx")
+    if err is not None:
+        return "unverifiable", err
+
+    if idx_magic is not None:
+        if idx_magic != IDX_MAGIC:
+            return "mixed", None
+        if has_dlt_db:
+            if dlt_magic != DLT_MAGIC:
+                return "mixed", None
+        elif dlt_magic is not None:
+            return "mixed", None
+        kind = "v2"
+    else:
+        if dlt_magic is not None:
+            return "mixed", None
+        kind = "legacy"
+
+    if check_gens:
         try:
-            if not dlt_db.is_file() or dlt_db.stat().st_size <= 0:
-                return False
-        except OSError:
-            return False
-        if _read_magic(dlt_bin) != DLT_MAGIC:
-            return False
-    elif dlt_db.exists():
-        return False
-    return True
+            entries = list(path.iterdir())
+        except OSError as exc:
+            return "unverifiable", exc
+        for entry in entries:
+            if not entry.name.startswith(_GEN_DIR_PREFIX):
+                continue
+            g_idx, err = _stat_strict(entry / "index.db")
+            if err is not None:
+                return "unverifiable", err
+            if g_idx is None:
+                continue
+            idx_shared = (
+                g_idx.st_dev == st_idx_db.st_dev and g_idx.st_ino == st_idx_db.st_ino
+            )
+            g_dlt, err = _stat_strict(entry / "delta.db")
+            if err is not None:
+                return "unverifiable", err
+            if g_dlt is not None and has_dlt_db:
+                dlt_shared = (
+                    g_dlt.st_dev == st_dlt_db.st_dev
+                    and g_dlt.st_ino == st_dlt_db.st_ino
+                )
+                if idx_shared != dlt_shared:
+                    return "mixed", None
+            elif idx_shared and has_dlt_db and g_dlt is None:
+                return "mixed", None
+    return kind, None
 
 
 def _resolve_index_dir(path, gen=None):
     """Resolve active index directory for a version directory given parsed index.gen."""
     if gen is not None:
         gen_dir = path / gen[0]
-        if _gen_dir_valid(gen_dir, gen[1]):
+        state, err = _validate_gen_dir_state(gen_dir, gen[1])
+        if state == _GEN_VALID:
             return gen_dir
+        if state == _GEN_UNVERIFIABLE:
+            raise err
+    st_mirror, err = _stat_strict(path / _MIRROR_STATE_FILE)
+    if err is not None:
+        raise err
+    if st_mirror is not None:
+        raise OSError(errno.EIO, "incomplete top-level index mirror", os.fspath(path))
     return path
 
 
 def active_index_dir(path):
-    """Return the active immutable index directory (generation subdir if upgraded, else path)."""
-    return _resolve_index_dir(path, _read_index_gen(path))
+    """Return the active immutable index directory (generation subdir if upgraded, else path).
+
+    Raises OSError if index.gen or its active generation cannot be read/verified or if
+    falling back to top-level would expose a partially mirrored mixed generation.
+    """
+    state, gen_name, has_delta, err = _inspect_index_gen(path)
+    if state == _GEN_VALID:
+        return path / gen_name
+    if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+        raise err
+    if state in (_GEN_PTR_CORRUPT, _GEN_INVALID):
+        kind, fb_err = _top_level_consistency(path, check_gens=True)
+        if kind == "unverifiable":
+            raise fb_err
+        if kind in ("v2", "legacy"):
+            return path
+        raise OSError(
+            errno.EIO,
+            f"inconsistent index generation ({state}) with {kind} top-level state",
+            os.fspath(path),
+        )
+    # _GEN_MISSING: ensure top-level was not interrupted mid-mirror.
+    st_mirror, merr = _stat_strict(path / _MIRROR_STATE_FILE)
+    if merr is not None:
+        raise merr
+    if st_mirror is not None:
+        raise OSError(errno.EIO, "incomplete top-level index mirror", os.fspath(path))
+    return path
 
 
 def is_delta_dir(path):
     """Return True if the version directory's active index is a delta."""
-    gen = _read_index_gen(path)
-    if gen is not None and _gen_dir_valid(path / gen[0], gen[1]):
-        return gen[1]
-    return (path / "delta.db").exists()
+    state, gen_name, has_delta, err = _inspect_index_gen(path)
+    if state == _GEN_VALID:
+        return has_delta
+    if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+        raise err
+    if state in (_GEN_PTR_CORRUPT, _GEN_INVALID):
+        kind, fb_err = _top_level_consistency(path, check_gens=True)
+        if kind == "unverifiable":
+            raise fb_err
+        if kind not in ("v2", "legacy"):
+            raise OSError(
+                errno.EIO,
+                f"inconsistent index generation ({state}) with {kind} top-level state",
+                os.fspath(path),
+            )
+    else:
+        st_mirror, merr = _stat_strict(path / _MIRROR_STATE_FILE)
+        if merr is not None:
+            raise merr
+        if st_mirror is not None:
+            raise OSError(errno.EIO, "incomplete top-level index mirror", os.fspath(path))
+    st_dlt, derr = _stat_strict(path / "delta.db")
+    if derr is not None:
+        raise derr
+    return st_dlt is not None
 
 
 def has_current_idx(path):
-    """Return True iff path holds a complete, current-format (v2) sidecar index."""
-    gen = _read_index_gen(path)
-    if gen is not None:
-        return _gen_dir_valid(path / gen[0], gen[1])
-    idx_db = path / "index.db"
-    idx = path / "index.idx"
-    if not idx_db.is_file() or not idx.is_file() or _read_magic(idx) != IDX_MAGIC:
-        return False
-    if (path / "delta.db").exists():
-        dlt = path / "delta.idx"
-        if not dlt.is_file() or _read_magic(dlt) != DLT_MAGIC:
-            return False
-    return True
+    """Return True iff path holds a complete, current-format (v2) sidecar index.
+
+    Raises OSError if index.gen or its target generation is unreadable/unverifiable.
+    """
+    state, gen_name, has_delta, err = _inspect_index_gen(path)
+    if state == _GEN_VALID:
+        return True
+    if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+        raise err
+    kind, fb_err = _top_level_consistency(
+        path, check_gens=(state in (_GEN_PTR_CORRUPT, _GEN_INVALID))
+    )
+    if kind == "unverifiable":
+        raise fb_err
+    if kind == "v2":
+        return True
+    if kind == "mixed" and state in (_GEN_PTR_CORRUPT, _GEN_INVALID):
+        raise OSError(
+            errno.EIO,
+            f"inconsistent index generation ({state}) with mixed top-level state",
+            os.fspath(path),
+        )
+    return False
 
 
 def needs_upgrade(path):
     """Return True if version directory is a legacy or incomplete cache upgradeable from file.json."""
-    return (
-        path.is_dir()
-        and (path / "file.json").is_file()
-        and (active_index_dir(path) / "index.db").is_file()
-        and not has_current_idx(path)
-    )
+    try:
+        if not path.is_dir() or not (path / "file.json").is_file():
+            return False
+        if has_current_idx(path):
+            return False
+        return (active_index_dir(path) / "index.db").is_file()
+    except OSError:
+        return False
+
+
+def _inspect_gen_metadata(gen_dir, has_delta):
+    """Derive ground-truth index metadata directly from a committed generation directory."""
+    info_in_gen = gen_dir / "info.json"
+    try:
+        data = json.loads(info_in_gen.read_bytes().decode())
+        if isinstance(data, dict) and data.get("indexFormat") == INDEX_FORMAT_VERSION:
+            mode = data.get("indexMode")
+            if (not has_delta and mode == "full") or (
+                has_delta and mode in ("sparse", "structural")
+            ):
+                return data, True
+    except (ValueError, UnicodeDecodeError, OSError):
+        pass
+
+    # Reconstruct index metadata from the committed SQLite tables when gen_dir/info.json is absent.
+    derived = {"indexFormat": INDEX_FORMAT_VERSION, "upgradedFromLegacy": True}
+    with contextlib.closing(
+        sqlite3.connect((gen_dir / "index.db").resolve().as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        overlay(db, gen_dir, "main", "nodes")
+        if not has_delta:
+            derived["indexMode"] = "full"
+            derived["reusedNodes"] = 0
+        else:
+            if has_spans(db, "main") or has_layout(db, "main"):
+                derived["indexMode"] = "structural"
+            else:
+                derived["indexMode"] = "sparse"
+        total_nodes = db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        derived["nodes"] = int(total_nodes)
+        if has_delta:
+            edited = db.execute("SELECT COUNT(*) FROM main_edits.nodes").fetchone()[0]
+            derived["reusedNodes"] = max(0, int(total_nodes) - int(edited))
+        pages = [
+            {"id": nid, "name": name, "nodes": int(endpos) - int(pos) + 1}
+            for nid, name, pos, endpos in db.execute(
+                "SELECT id,name,pos,endpos FROM nodes WHERE parent=1 ORDER BY pos"
+            )
+        ]
+        derived["pages"] = pages
+    return derived, False
+
+
+def read_version_info(path):
+    """Read authoritative info.json for a version directory (prefers active generation info.json)."""
+    idx_dir = active_index_dir(path)
+    if idx_dir != path:
+        gen_info = idx_dir / "info.json"
+        try:
+            data = json.loads(gen_info.read_bytes().decode())
+            if isinstance(data, dict):
+                return data
+        except (FileNotFoundError, ValueError, UnicodeDecodeError):
+            pass
+    return json.loads((path / "info.json").read_bytes().decode())
+
+
+def _info_matches_gen(top_info, gen_info, has_delta):
+    if not isinstance(top_info, dict):
+        return False
+    expected_mode = gen_info.get("indexMode")
+    if not has_delta and top_info.get("indexMode") != "full":
+        return False
+    if has_delta and top_info.get("indexMode") not in ("sparse", "structural"):
+        return False
+    if expected_mode and top_info.get("indexMode") != expected_mode:
+        return False
+    if top_info.get("indexFormat") != INDEX_FORMAT_VERSION:
+        return False
+    for key in ("nodes", "reusedNodes", "pages"):
+        if key in gen_info and top_info.get(key) != gen_info[key]:
+            return False
+    return True
+
+
+def _sync_top_level_info(path, gen_dir, has_delta):
+    """Ensure top-level info.json matches the committed active generation.
+
+    Preserves all business metadata (version, sha256, bytes, downloadMs, geometry, etc.)
+    and directory mtime/atime so recovery never distorts LRU TTL. Best-effort on OSError.
+    """
+    top_info_path = path / "info.json"
+    gen_info_path = gen_dir / "info.json"
+
+    try:
+        if gen_info_path.is_file() and top_info_path.is_file():
+            if top_info_path.samefile(gen_info_path):
+                return True
+    except OSError:
+        pass
+
+    try:
+        gen_meta, is_full_info = _inspect_gen_metadata(gen_dir, has_delta)
+    except (OSError, sqlite3.Error):
+        return False
+
+    existing = {}
+    try:
+        raw_top = top_info_path.read_bytes()
+        parsed = json.loads(raw_top.decode())
+        if isinstance(parsed, dict):
+            existing = parsed
+    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+        existing = {}
+    except OSError:
+        return False
+
+    if _info_matches_gen(existing, gen_meta, has_delta):
+        return True
+
+    pid = os.getpid()
+    tid = threading.get_ident()
+    tmp_info = path / f"{_INFO_TMP_PREFIX}{pid}.{tid}"
+    orig_stat = None
+    with contextlib.suppress(OSError):
+        orig_stat = path.stat()
+
+    try:
+        if is_full_info and gen_info_path.is_file():
+            # Preserve any extra keys present in top-level info.json that gen_info might lack.
+            merged = dict(existing)
+            merged.update(gen_meta)
+            if merged == gen_meta:
+                # Hard-link gen_dir/info.json -> tmp -> os.replace (zero extra blocks, immune to ENOSPC writes).
+                try:
+                    tmp_info.unlink(missing_ok=True)
+                    os.link(gen_info_path, tmp_info)
+                    os.replace(tmp_info, top_info_path)
+                    return True
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        tmp_info.unlink(missing_ok=True)
+            _write_file_durable(tmp_info, encode(merged))
+            os.replace(tmp_info, top_info_path)
+            return True
+        merged = dict(existing)
+        merged.update(gen_meta)
+        _write_file_durable(tmp_info, encode(merged))
+        os.replace(tmp_info, top_info_path)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_info.unlink(missing_ok=True)
+        return False
+    finally:
+        if orig_stat is not None:
+            with contextlib.suppress(OSError):
+                os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
 
 
 def _sync_top_level_links(path, gen_dir, has_delta):
@@ -511,16 +898,46 @@ def _sync_top_level_links(path, gen_dir, has_delta):
 
     Always runs AFTER index.gen is atomically committed so any OSError (e.g. ENOSPC)
     or crash during mirroring cannot affect reader consistency: all readers resolve
-    index.gen -> gen_dir. Mirroring reclaims superseded legacy inodes on disk and
-    preserves top-level hard-link visibility between shared checkpoints.
+    index.gen -> gen_dir. Writes .mirror.active before mutating top-level files and
+    removes it only after every link/unlink succeeds so a crash mid-mirror is always
+    detectable and can never cause silent mixed-generation fallback.
     """
     files = ("index.db", "index.idx") + (("delta.db", "delta.idx") if has_delta else ())
+    stale_files = () if has_delta else ("delta.db", "delta.idx")
+
+    # Fast check: already fully mirrored and no stale marker?
+    marker = path / _MIRROR_STATE_FILE
+    all_synced = not marker.exists()
+    if all_synced:
+        for fname in files:
+            src = gen_dir / fname
+            dst = path / fname
+            try:
+                if not (src.is_file() and dst.exists() and dst.samefile(src)):
+                    all_synced = False
+                    break
+            except OSError:
+                all_synced = False
+                break
+        if all_synced:
+            for stale in stale_files:
+                if (path / stale).exists():
+                    all_synced = False
+                    break
+    if all_synced:
+        return True
+
     pid = os.getpid()
     tid = threading.get_ident()
+    with contextlib.suppress(OSError):
+        _write_file_durable(marker, gen_dir.name.encode())
+
+    ok = True
     for fname in files:
         src = gen_dir / fname
         dst = path / fname
         if not src.is_file():
+            ok = False
             continue
         try:
             if dst.exists() and dst.samefile(src):
@@ -533,44 +950,106 @@ def _sync_top_level_links(path, gen_dir, has_delta):
             os.link(src, tmp)
             os.replace(tmp, dst)
         except OSError:
+            ok = False
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-    if not has_delta:
-        for stale in ("delta.db", "delta.idx"):
-            with contextlib.suppress(OSError):
-                (path / stale).unlink(missing_ok=True)
+    for stale in stale_files:
+        try:
+            (path / stale).unlink(missing_ok=True)
+        except OSError:
+            ok = False
+
+    if ok:
+        with contextlib.suppress(OSError):
+            marker.unlink(missing_ok=True)
+    return ok
 
 
-def cleanup_upgrade_temps(path):
-    """Remove leftover crash-interrupted temp files and unreferenced generation directories."""
+def _get_upgrade_lock(path):
+    key = os.fspath(path.resolve())
+    with _upgrade_locks_guard:
+        lk = _upgrade_locks.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _upgrade_locks[key] = lk
+        return lk
+
+
+def cleanup_upgrade_temps(path, keep_gen=None):
+    """Remove leftover crash-interrupted temp files and unreferenced generation directories.
+
+    Safety invariants:
+    - Never runs concurrently with an in-process upgrade of the same path.
+    - On transient/permission errors reading index.gen or verifying its generation
+      (EIO, EACCES, EMFILE, ...), preserves index.gen and ALL .idxgen.* directories.
+    - Never unlinks a corrupt/dangling index.gen unless top-level files are confirmed
+      consistent (never mixed/partially mirrored).
+    - Never removes temp/generation entries belonging to another live process PID.
+    - Restores directory mtime/atime so cleanup does not skew LRU TTL.
+    """
     if not path.is_dir():
         return 0
-    active_gen = None
-    gen = _read_index_gen(path)
-    if gen is not None and _gen_dir_valid(path / gen[0], gen[1]):
-        active_gen = gen[0]
-        # Finish any post-commit top-level hard-link sync interrupted by a prior crash/ENOSPC.
-        _sync_top_level_links(path, path / active_gen, gen[1])
-    elif (path / INDEX_GEN_FILE).exists() and (path / "index.db").is_file():
-        # Corrupt or dangling index.gen with intact legacy index.db: discard invalid pointer.
-        with contextlib.suppress(OSError):
-            (path / INDEX_GEN_FILE).unlink(missing_ok=True)
 
-    removed = 0
-    try:
-        entries = list(path.iterdir())
-    except OSError:
+    lk = _get_upgrade_lock(path)
+    if not lk.acquire(blocking=False):
         return 0
-    for entry in entries:
-        name = entry.name
-        is_temp = (
-            name.startswith(_UPGRADE_TMP_PREFIX)
-            or name.startswith(_GEN_PTR_TMP_PREFIX)
-            or name.startswith(_MIRROR_TMP_PREFIX)
-            or name.startswith(_INFO_TMP_PREFIX)
-        )
-        is_stale_gen = name.startswith(_GEN_DIR_PREFIX) and name != active_gen
-        if is_temp or is_stale_gen:
+    try:
+        orig_stat = None
+        with contextlib.suppress(OSError):
+            orig_stat = path.stat()
+
+        state, gen_name, has_delta, _ = _inspect_index_gen(path)
+        if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+            # Transient read/permission failure: preserve pointer and all generations.
+            return 0
+
+        active_gen = None
+        allow_gen_prune = True
+        if state == _GEN_VALID:
+            active_gen = gen_name
+            _sync_top_level_links(path, path / active_gen, has_delta)
+            _sync_top_level_info(path, path / active_gen, has_delta)
+        elif state in (_GEN_PTR_CORRUPT, _GEN_INVALID):
+            kind, _ = _top_level_consistency(path, check_gens=True)
+            if kind in ("v2", "legacy"):
+                with contextlib.suppress(OSError):
+                    (path / INDEX_GEN_FILE).unlink(missing_ok=True)
+            else:
+                # Top-level is mixed or unverifiable: do not destroy pointer or valid generations.
+                allow_gen_prune = False
+        else:
+            # _GEN_MISSING: if a partial mirror marker exists, do not prune valid generations.
+            st_m, merr = _stat_strict(path / _MIRROR_STATE_FILE)
+            if merr is not None or st_m is not None:
+                allow_gen_prune = False
+
+        removed = 0
+        try:
+            entries = list(path.iterdir())
+        except OSError:
+            return 0
+        my_pid = os.getpid()
+        for entry in entries:
+            name = entry.name
+            if name == _MIRROR_STATE_FILE:
+                continue
+            is_temp = (
+                name.startswith(_UPGRADE_TMP_PREFIX)
+                or name.startswith(_GEN_PTR_TMP_PREFIX)
+                or name.startswith(_MIRROR_TMP_PREFIX)
+                or name.startswith(_INFO_TMP_PREFIX)
+            )
+            is_stale_gen = (
+                allow_gen_prune
+                and name.startswith(_GEN_DIR_PREFIX)
+                and name != active_gen
+                and name != keep_gen
+            )
+            if not (is_temp or is_stale_gen):
+                continue
+            pid = _parse_pid_from_temp_name(name)
+            if pid is not None and pid != my_pid and _pid_is_alive(pid):
+                continue
             try:
                 if entry.is_dir():
                     shutil.rmtree(entry, ignore_errors=True)
@@ -579,17 +1058,12 @@ def cleanup_upgrade_temps(path):
                 removed += 1
             except OSError:
                 pass
-    return removed
-
-
-def _get_upgrade_lock(path):
-    key = os.fspath(path.resolve())
-    with _upgrade_locks_guard:
-        lk = _upgrade_locks.get(key)
-        if lk is None:
-            lk = threading.Lock()
-            _upgrade_locks[key] = lk
-        return lk
+        if orig_stat is not None:
+            with contextlib.suppress(OSError):
+                os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        return removed
+    finally:
+        lk.release()
 
 
 def _version_from_dir(path):
@@ -609,38 +1083,80 @@ def _version_from_dir(path):
 def upgrade_version_dir(path, base_dir=None, min_free=None):
     """Atomically and idempotently upgrade a legacy version dir from its local file.json.
 
-    Uses generation-directory staging (.idxgen.*) + single POSIX-atomic os.replace()
-    on index.gen so the entire index set (index.db, index.idx, delta.db, delta.idx)
-    switches in one indivisible step:
+    Uses generation-directory staging (.idxgen.*) + generation-scoped info.json + single
+    POSIX-atomic os.replace() on index.gen so both the index set and its metadata switch
+    in one indivisible step:
     - Never touches Figma API.
-    - Deduplicates concurrent upgrades of the same directory via per-path lock.
+    - Deduplicates concurrent upgrades of the same directory via per-path RLock.
     - Never mutates existing legacy index files before index.gen commits; any error
       (ENOSPC, EIO, permission error, SIGKILL) leaves the legacy cache immediately
       readable without requiring a retry.
-    - Preserves hard-link sharing with base checkpoints and existing legacy deltas.
-    - Preserves original directory mtime so background migration does not skew LRU TTL.
+    - On alreadyCurrent / post-crash recovery, automatically reconciles top-level hard
+      links and info.json without distorting LRU mtime.
     """
-    if has_current_idx(path):
-        gen = _read_index_gen(path)
-        if gen is not None and os.access(path, os.W_OK):
+    try:
+        state, gen_name, has_delta, err = _inspect_index_gen(path)
+    except OSError as exc:
+        return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+    if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+        return {"upgraded": False, "reason": "os_error", "error": str(err)}
+    if state == _GEN_VALID:
+        if os.access(path, os.W_OK):
             with _get_upgrade_lock(path):
-                _sync_top_level_links(path, path / gen[0], gen[1])
+                orig_stat = None
+                with contextlib.suppress(OSError):
+                    orig_stat = path.stat()
+                _sync_top_level_links(path, path / gen_name, has_delta)
+                _sync_top_level_info(path, path / gen_name, has_delta)
+                if orig_stat is not None:
+                    with contextlib.suppress(OSError):
+                        os.utime(
+                            path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns)
+                        )
         return {"upgraded": False, "alreadyCurrent": True}
+    try:
+        if has_current_idx(path):
+            return {"upgraded": False, "alreadyCurrent": True}
+    except OSError as exc:
+        return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+
     raw = path / "file.json"
-    if not raw.is_file() or not (active_index_dir(path) / "index.db").is_file():
+    try:
+        cur_idx_dir = active_index_dir(path)
+    except OSError as exc:
+        return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+    if not raw.is_file() or not (cur_idx_dir / "index.db").is_file():
         return {"upgraded": False, "reason": "missing_source"}
     if not os.access(path, os.W_OK):
         return {"upgraded": False, "reason": "readonly"}
 
     lk = _get_upgrade_lock(path)
     with lk:
-        if has_current_idx(path):
-            gen = _read_index_gen(path)
-            if gen is not None:
-                _sync_top_level_links(path, path / gen[0], gen[1])
+        state, gen_name, has_delta, err = _inspect_index_gen(path)
+        if state in (_GEN_PTR_UNREADABLE, _GEN_UNVERIFIABLE):
+            return {"upgraded": False, "reason": "os_error", "error": str(err)}
+        if state == _GEN_VALID:
+            orig_stat = None
+            with contextlib.suppress(OSError):
+                orig_stat = path.stat()
+            _sync_top_level_links(path, path / gen_name, has_delta)
+            _sync_top_level_info(path, path / gen_name, has_delta)
+            if orig_stat is not None:
+                with contextlib.suppress(OSError):
+                    os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
             return {"upgraded": False, "alreadyCurrent": True}
+        try:
+            if has_current_idx(path):
+                return {"upgraded": False, "alreadyCurrent": True}
+        except OSError as exc:
+            return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+
         cleanup_upgrade_temps(path)
-        if not raw.is_file() or not (active_index_dir(path) / "index.db").is_file():
+        try:
+            cur_idx_dir = active_index_dir(path)
+        except OSError as exc:
+            return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+        if not raw.is_file() or not (cur_idx_dir / "index.db").is_file():
             return {"upgraded": False, "reason": "missing_source"}
         try:
             orig_dir_stat = path.stat()
@@ -657,13 +1173,16 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
         if not version:
             return {"upgraded": False, "reason": "unknown_version"}
 
-        is_delta = is_delta_dir(path)
+        try:
+            is_delta = is_delta_dir(path)
+        except OSError as exc:
+            return {"upgraded": False, "reason": "os_error", "error": str(exc)}
+
         pid = os.getpid()
         tid = threading.get_ident()
         gen_name = f"{_GEN_DIR_PREFIX}{time.time_ns()}.{pid}.{tid}"
         gen_dir = path / gen_name
         tmp_ptr = path / f"{_GEN_PTR_TMP_PREFIX}{pid}.{tid}"
-        tmp_info = path / f"{_INFO_TMP_PREFIX}{pid}.{tid}"
         committed = False
         shutil.rmtree(gen_dir, ignore_errors=True)
         try:
@@ -675,23 +1194,26 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
             if is_delta:
                 # Try upgrading legacy delta against an already-current v2 full checkpoint.
                 cand = None
-                if (
-                    base_dir is not None
-                    and base_dir != path
-                    and has_current_idx(base_dir)
-                    and not is_delta_dir(base_dir)
-                ):
-                    cand = base_dir
-                elif path.parent.is_dir():
-                    full_v2 = [
-                        v
-                        for v in path.parent.iterdir()
-                        if v != path
-                        and v.is_dir()
-                        and v.name.isdecimal()
-                        and not is_delta_dir(v)
-                        and has_current_idx(v)
-                    ]
+                try:
+                    if (
+                        base_dir is not None
+                        and base_dir != path
+                        and has_current_idx(base_dir)
+                        and not is_delta_dir(base_dir)
+                    ):
+                        cand = base_dir
+                except OSError:
+                    cand = None
+                if cand is None and path.parent.is_dir():
+                    full_v2 = []
+                    for v in path.parent.iterdir():
+                        if v == path or not v.is_dir() or not v.name.isdecimal():
+                            continue
+                        try:
+                            if not is_delta_dir(v) and has_current_idx(v):
+                                full_v2.append(v)
+                        except OSError:
+                            continue
                     if full_v2:
                         cand = max(full_v2, key=lambda v: v.stat().st_mtime_ns)
                 if cand is not None:
@@ -749,25 +1271,16 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
                     "error": "staged generation incomplete",
                 }
 
-            # Single POSIX-atomic commit point: switches the entire index set at once.
-            ptr_payload = encode(
-                {
-                    "format": INDEX_FORMAT_VERSION,
-                    "dir": gen_name,
-                    "hasDelta": built_as_delta,
-                }
-            )
-            _write_file_durable(tmp_ptr, ptr_payload)
-            os.replace(tmp_ptr, path / INDEX_GEN_FILE)
-            committed = True
-
-            # Update info.json atomically (best-effort after index.gen commit).
+            # Stage merged info.json INSIDE the immutable generation directory BEFORE committing
+            # index.gen so index files and metadata become active in the same atomic rename.
             upgrade_ms = round((time.monotonic() - started) * 1000)
             info_path = path / "info.json"
             existing = {}
             if info_path.is_file():
                 with contextlib.suppress(ValueError, OSError):
-                    existing = json.loads(info_path.read_bytes().decode())
+                    parsed_info = json.loads(info_path.read_bytes().decode())
+                    if isinstance(parsed_info, dict):
+                        existing = parsed_info
             existing.update(
                 version=res.get("version", version),
                 lastModified=res.get("lastModified", existing.get("lastModified", "")),
@@ -779,17 +1292,26 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
                 upgradedFromLegacy=True,
                 upgradeMs=upgrade_ms,
             )
-            try:
-                _write_file_durable(tmp_info, encode(existing))
-                os.replace(tmp_info, info_path)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    tmp_info.unlink(missing_ok=True)
+            _write_file_durable(gen_dir / "info.json", encode(existing))
 
-            # Mirror hard links to top level AFTER commit so old legacy inodes are freed
-            # and external hard-link checks see shared inodes, without risking consistency.
+            # Single POSIX-atomic commit point: switches the entire index set + metadata at once.
+            ptr_payload = encode(
+                {
+                    "format": INDEX_FORMAT_VERSION,
+                    "dir": gen_name,
+                    "hasDelta": built_as_delta,
+                }
+            )
+            _write_file_durable(tmp_ptr, ptr_payload)
+            os.replace(tmp_ptr, path / INDEX_GEN_FILE)
+            committed = True
+
+            # Sync top-level hard links and top-level info.json AFTER commit (best-effort;
+            # any crash/ENOSPC here leaves the committed generation + gen_dir/info.json valid,
+            # and cleanup_upgrade_temps / alreadyCurrent completes sync automatically).
             _sync_top_level_links(path, gen_dir, built_as_delta)
-            cleanup_upgrade_temps(path)
+            _sync_top_level_info(path, gen_dir, built_as_delta)
+            cleanup_upgrade_temps(path, keep_gen=gen_name)
 
             # Restore directory mtime AFTER cleanup so background upgrade does not distort LRU expiry.
             with contextlib.suppress(OSError):
@@ -806,8 +1328,6 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
         finally:
             with contextlib.suppress(OSError):
                 tmp_ptr.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                tmp_info.unlink(missing_ok=True)
             if not committed and gen_dir.exists():
                 shutil.rmtree(gen_dir, ignore_errors=True)
 
@@ -819,52 +1339,57 @@ def build_index(tmp, version):
     index_idx = tmp / "index.idx"
     delta = tmp / "delta.db"
     delta_idx = tmp / "delta.idx"
-    bases = [
-        v
-        for v in tmp.parent.iterdir()
-        if v.name.isdecimal() and (active_index_dir(v) / "index.db").is_file()
-    ]
+    bases = []
+    for v in tmp.parent.iterdir():
+        if not v.name.isdecimal():
+            continue
+        try:
+            idx_dir = active_index_dir(v)
+            if not (idx_dir / "index.db").is_file():
+                continue
+            v2 = has_current_idx(v)
+            dlt = is_delta_dir(v)
+            mtime = v.stat().st_mtime_ns
+        except OSError:
+            continue
+        bases.append((v, idx_dir, v2, dlt, mtime))
     if bases:
         # Prefer current v2 full checkpoints (matching file.json + index.idx) for zero-parse memcmp skip.
-        full_v2 = [
-            v
-            for v in bases
-            if has_current_idx(v) and not is_delta_dir(v)
-        ]
-        any_v2 = [v for v in bases if has_current_idx(v)]
+        full_v2 = [b for b in bases if b[2] and not b[3]]
+        any_v2 = [b for b in bases if b[2]]
         cand_dir = None
+        cand_idx = None
+        cand_v2 = False
         use_base_raw = False
         if full_v2:
-            cand_dir = max(full_v2, key=lambda v: v.stat().st_mtime_ns)
+            cand_dir, cand_idx, cand_v2, _, _ = max(full_v2, key=lambda b: b[4])
             use_base_raw = True
         elif any_v2:
-            cand_dir = max(any_v2, key=lambda v: v.stat().st_mtime_ns)
+            cand_dir, cand_idx, cand_v2, _, _ = max(any_v2, key=lambda b: b[4])
             use_base_raw = False
         else:
             # No v2 base yet: try on-demand upgrading the newest writable legacy full checkpoint
             # so this and all subsequent incremental builds run on the fast v2 path.
-            legacy_full = sorted(
-                (v for v in bases if not is_delta_dir(v)),
-                key=lambda v: v.stat().st_mtime_ns,
-                reverse=True,
-            )
+            legacy_full = sorted((b for b in bases if not b[3]), key=lambda b: b[4], reverse=True)
             legacy_order = legacy_full + sorted(
-                (v for v in bases if is_delta_dir(v)),
-                key=lambda v: v.stat().st_mtime_ns,
-                reverse=True,
+                (b for b in bases if b[3]), key=lambda b: b[4], reverse=True
             )
-            cand_dir = legacy_order[0]
+            cand_dir, cand_idx, cand_v2, _, _ = legacy_order[0]
             if _auto_migrate_enabled():
-                for v in legacy_order:
+                for v, _, _, _, _ in legacy_order:
                     if needs_upgrade(v):
                         up = upgrade_version_dir(v)
                         if up.get("upgraded") or up.get("alreadyCurrent"):
-                            cand_dir = v
-                            use_base_raw = not is_delta_dir(v)
-                            break
+                            try:
+                                cand_idx = active_index_dir(v)
+                                cand_v2 = has_current_idx(v)
+                                use_base_raw = not is_delta_dir(v)
+                                cand_dir = v
+                                break
+                            except OSError:
+                                continue
 
-        if cand_dir is not None and has_current_idx(cand_dir):
-            cand_idx = active_index_dir(cand_dir)
+        if cand_dir is not None and cand_v2:
             try:
                 os.link(cand_idx / "index.db", index)
                 os.link(cand_idx / "index.idx", index_idx)
@@ -1100,25 +1625,27 @@ def overlay(db, path, schema, view):
 def connect(path):
     last_err = None
     for _ in range(3):
-        gen_before = _read_index_gen(path)
-        idx_dir = _resolve_index_dir(path, gen_before)
+        idx_before = active_index_dir(path)
         db = None
         try:
             db = sqlite3.connect(
-                (idx_dir / "index.db").resolve().as_uri() + "?mode=ro", uri=True
+                (idx_before / "index.db").resolve().as_uri() + "?mode=ro", uri=True
             )
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA cache_size=-4096")
-            overlay(db, idx_dir, "main", "nodes")
+            overlay(db, idx_before, "main", "nodes")
         except (sqlite3.OperationalError, OSError) as exc:
             if db is not None:
                 with contextlib.suppress(Exception):
                     db.close()
             last_err = exc
-            if _read_index_gen(path) != gen_before:
-                continue
+            try:
+                if active_index_dir(path) != idx_before:
+                    continue
+            except OSError:
+                pass
             raise
-        if _read_index_gen(path) == gen_before:
+        if active_index_dir(path) == idx_before:
             return db
         db.close()
     if last_err is not None:
@@ -1391,16 +1918,22 @@ def filtered(source, ids):
 
 
 def compare(a, b, dest, ids=(), source=None):
-    # On-demand upgrade of writable legacy directories (full checkpoints first so deltas link cleanly).
-    if _auto_migrate_enabled():
-        upgrade_targets = [d for d in (a, b) if needs_upgrade(d)]
+    # Single-pass v2 check; only inspect/upgrade when an endpoint is not yet current v2.
+    a_v2 = has_current_idx(a)
+    b_v2 = has_current_idx(b)
+    if _auto_migrate_enabled() and (not a_v2 or not b_v2):
+        upgrade_targets = [
+            d for d, ok in ((a, a_v2), (b, b_v2)) if not ok and needs_upgrade(d)
+        ]
         if upgrade_targets:
             upgrade_targets.sort(key=is_delta_dir)
             for d in upgrade_targets:
                 upgrade_version_dir(d)
+            a_v2 = has_current_idx(a)
+            b_v2 = has_current_idx(b)
 
     # Ultra-fast Go path when both versions have current v2 binary sidecar indexes.
-    has_idx = has_current_idx(a) and has_current_idx(b)
+    has_idx = a_v2 and b_v2
     if source is not None and has_idx:
         ok, code, res, err = _figscan_call(
             "filter",

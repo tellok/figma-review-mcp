@@ -656,22 +656,13 @@ func (w *sqlWriter) Close() error {
 
 // ReadChangesTable streams `SELECT data FROM changes ORDER BY seq` directly from a SQLite 3 file.
 func ReadChangesTable(dbPath string, fn func(data []byte) error) error {
-	f, err := os.Open(dbPath)
+	m, err := openMmap(dbPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	var mem []byte
-	if fi.Size() <= 32<<20 {
-		mem, err = os.ReadFile(dbPath)
-		if err != nil {
-			return err
-		}
-	}
+	defer m.Close()
+	f := m.f
+	mem := m.data
 	var hdr [100]byte
 	if mem != nil {
 		if len(mem) < 100 {

@@ -182,17 +182,24 @@ function rpc(
         timeout: name === "activity" ? 500 : 15000,
       },
       (res) => {
-        let data = "";
-        res.setEncoding("utf8");
-        res.on("data", (s) => {
-          data += s;
-          if (data.length > 1024 * 1024)
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 1024 * 1024) {
             res.destroy(new Error("Snapshot result too large"));
+            return;
+          }
+          chunks.push(chunk);
         });
         res.on("error", reject);
         res.on("end", () => {
           try {
-            resolve(JSON.parse(data));
+            const text =
+              chunks.length === 1
+                ? chunks[0].toString("utf8")
+                : Buffer.concat(chunks, total).toString("utf8");
+            resolve(JSON.parse(text));
           } catch {
             reject(new Error("Invalid snapshot response"));
           }
