@@ -37,6 +37,7 @@ runs:
       env:
         COMPONENT: ${{ inputs.component }}
         ARCH: ${{ inputs.arch }}
+        BUILD: ${{ steps.target.outputs.build }}
       run: bash scripts/platform.sh accept
     - id: publish
       if: steps.target.outputs.build == 'true'

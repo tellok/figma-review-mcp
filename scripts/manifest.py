@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from version import TEMP, git, output, require
+from version import TEMP, git, require
 
 SOURCE = os.environ.get("SOURCE")
 VERSION = os.environ.get("VERSION")
@@ -134,10 +134,3 @@ if __name__ == "__main__":
     (TEMP / "assets.json").write_text(
         json.dumps([{"path": str(path), "name": path.name, "hash": "sha256:" + digest}])
     )
-    tags = git("tag", "--list", "v*").splitlines()
-    latest = all(
-        tuple(map(int, t[1:].split("."))) <= tuple(map(int, VERSION.split(".")))
-        for t in tags
-        if re.fullmatch(r"v\d+\.\d+\.\d+", t)
-    )
-    output("latest", str(latest and os.environ["GITHUB_EVENT_NAME"] == "push").lower())

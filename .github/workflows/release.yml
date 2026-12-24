@@ -112,8 +112,7 @@ jobs:
       - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6
         with:
           version: '1.3.0'
-      - id: manifest
-        name: Verify OCI indexes and pull each platform
+      - name: Verify OCI indexes and pull each platform
         env:
           CONTROL: ${{ github.workflow_sha }}
         run: |
@@ -126,4 +125,11 @@ jobs:
           name: Figma Review MCP v${{ steps.unit.outputs.version }}
           notes-file: .release-tmp/notes.md
           assets-file: .release-tmp/assets.json
-          latest: ${{ steps.manifest.outputs.latest }}
+          latest: 'false'
+      - name: Reconcile stable GitHub and GHCR aliases
+        env:
+          CONTROL: ${{ github.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git show "$CONTROL:scripts/promote.py" > .release-tmp/promote.py
+          python3 .release-tmp/promote.py
