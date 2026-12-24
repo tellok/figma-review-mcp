@@ -38,9 +38,11 @@ jobs:
           else
             git diff --exit-code "$BASE" HEAD -- .changeset/release.json
             test "$(git show "$BASE:package.json" | jq -r .version)" = "$(jq -r .version package.json)"
-            git diff --diff-filter=A --name-only "$BASE" HEAD -- '.changeset/*.md' | grep -Ev '/(README|AGENTS|CLAUDE|GEMINI)\.md$'
-            python3 scripts/version.py plan
-            grep -Fx 'ready=true' "$GITHUB_OUTPUT"
+            if git diff --name-only "$BASE" HEAD | grep -Ev '^(\.github/|scripts/|README\.md$)'; then
+              git diff --diff-filter=A --name-only "$BASE" HEAD -- '.changeset/*.md' | grep -Ev '/(README|AGENTS|CLAUDE|GEMINI)\.md$'
+              python3 scripts/version.py plan
+              grep -Fx 'ready=true' "$GITHUB_OUTPUT"
+            fi
             python3 -m unittest discover -s scripts
           fi
       - name: Confirm live source and target

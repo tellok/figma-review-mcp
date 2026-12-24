@@ -109,9 +109,16 @@ jobs:
           arch: arm64
           context: .
           token: ${{ github.token }}
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6
+        with:
+          version: '1.3.0'
       - id: manifest
         name: Verify OCI indexes and pull each platform
-        run: python3 scripts/manifest.py
+        env:
+          CONTROL: ${{ github.workflow_sha }}
+        run: |
+          git show "$CONTROL:scripts/manifest.py" > .release-tmp/manifest.py
+          PYTHONPATH=scripts python3 .release-tmp/manifest.py
       - uses: tellok/actions/github-actions/github-release@9df224593aad286a012adc6760fa7de7cb175e22
         with:
           source: ${{ matrix.source }}

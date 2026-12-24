@@ -80,6 +80,20 @@ class ReleaseTests(unittest.TestCase):
                 for p, d in expected.items()
             ],
         }
+        import json
+
+        with patch.object(
+            manifest,
+            "docker",
+            return_value=json.dumps(
+                {"schemaVersion": 2, "manifests": index["manifests"]}
+            ),
+        ):
+            built = manifest.assemble("example", expected, "source")
+            self.assertEqual(
+                built["mediaType"], "application/vnd.oci.image.index.v1+json"
+            )
+            self.assertEqual(built["manifests"], index["manifests"])
         manifest.check(index, expected, "source")
         with self.assertRaises(ValueError):
             manifest.check(index, expected, "other")
