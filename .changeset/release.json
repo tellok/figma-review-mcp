@@ -1,0 +1,14 @@
+{
+  "base": "c1d733c607e1f941aadfb98a772529aada8a9646",
+  "package": "@tellok/figma-review-mcp",
+  "old": "1.2.1",
+  "version": "1.2.2",
+  "changesets": [
+    "verified-delivery"
+  ],
+  "bump": "patch",
+  "images": [
+    "ghcr.io/tellok/figma-review-mcp",
+    "ghcr.io/tellok/figma-review-worker"
+  ]
+}
