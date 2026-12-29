@@ -78,12 +78,12 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
         if(name==='design_head') {
             calls.push(args);
             return res.end(JSON.stringify(version==='403'?{state:'error',status:403}:
-                {state:'ready',name:'Demo',version,lastModified}));
+                {state:'ready',name:'Demo',version,lastModified,latest:args.version===undefined,paths:args.paths}));
         }
         if(args.waiting) mode='ready';
         reads.push([name,args,req.headers['x-figma-token']]);
         res.end(JSON.stringify({state:mode,version:mode==='ready'?args.version:'0',
-            cacheHit:true,lastModified:args.lastModified,paths:args.paths,data:{document,version:args.version,lastModified:args.lastModified},truncated:args.version==='2',omitted:['9:1']}));
+            cacheHit:true,latest:args.latest,lastModified:args.lastModified,paths:args.paths,data:{document,version:args.version,lastModified:args.lastModified},truncated:args.version==='2',omitted:['9:1']}));
     });
     t.after(()=>{globalThis.fetch=original;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
     await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
@@ -154,7 +154,7 @@ test('overlapping reads of the same version cannot share different revisions', a
         let body='';
         for await(const chunk of req) body+=chunk;
         const {name,args}=JSON.parse(body);
-        const common={state:'ready',version:'42',paths:false};
+        const common={state:'ready',version:'42',paths:false,latest:true};
         if(name==='design_head') return res.end(JSON.stringify({...common,lastModified:stamp}));
         if(args.lastModified===old) {
             notify();

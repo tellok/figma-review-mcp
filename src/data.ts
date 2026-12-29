@@ -60,32 +60,38 @@ function check(result: Record<string, any>) {
   }
 }
 
-async function read(tool: string, args: DesignArgs, token: string) {
+async function read(tool: string, args: DesignArgs, token: string, previous?: string) {
   if (!process.env.SNAPSHOT_SOCKET) throw new ReadError("Design cache requires SNAPSHOT_SOCKET");
   const { fileKey, nodeId, depth, geometry, ids } = args;
   const simple = tool === dataTool.name;
   const paths = geometry === "paths";
+  const latest = args.version === undefined;
   if (depth !== undefined && (!Number.isInteger(depth) || depth < 0))
     throw new ReadError("Invalid depth");
   if (geometry !== undefined && !paths) throw new ReadError("Invalid geometry");
-  const head = await share(JSON.stringify(["head", token, fileKey, args.version]),
-    () => rpc("design_head", { fileKey, version: args.version }, token));
+  const head = await share(JSON.stringify(["head", token, fileKey, args.version, paths]),
+    () => rpc("design_head", { fileKey, version: args.version, paths }, token));
   check(head);
+  if (head.latest !== latest || head.paths !== paths)
+    throw new ReadError("Design cache mode mismatch");
   const { version, lastModified } = head;
   if (!z.string().datetime({ offset: true }).safeParse(lastModified).success)
     throw new ReadError("Invalid Figma lastModified");
   if (typeof version !== "string" || !/^\d{1,40}$/.test(version) ||
       (args.version !== undefined && args.version !== version))
     throw new ReadError("Figma version mismatch");
+  const revision = JSON.stringify([version, lastModified]);
+  if (revision === previous)
+    throw new ReadError("Figma probe and response disagree, retry later");
   const nodeIds = nodeId ? [nodeId] : ids?.replaceAll("-", ":").split(",").slice(0, 32) ?? [];
-  const request = { ...args, tool, version, lastModified, paths, nodeIds,
+  const request = { ...args, tool, version, lastModified, latest, paths, nodeIds,
     depth: simple ? Math.min(64, depth === 0 && !nodeId ? 1 : depth ?? 64) : depth };
   // Figma's file-level ids include ancestors and dependencies. Cache these
   // exact projections and plugin/branch extensions separately from snapshots.
   const variant = args.plugin_data !== undefined || args.branch_data === true ||
     (tool === "figma_get_file" && ids !== undefined);
   const method = variant ? "design_variant" : simple ? "design_tree" : "design_rest";
-  return share(JSON.stringify([token, request, depth]), async () => {
+  const result = share(JSON.stringify([token, request, depth]), async () => {
     const started = Date.now();
     let result = await rpc(method, request, token);
     const hit = result.state === "ready" && result.cacheHit === true;
@@ -93,7 +99,7 @@ async function read(tool: string, args: DesignArgs, token: string) {
       await activity({fileKey, paths, nodeIds, head: args.version ? undefined : version}, token);
     } else if (result.state === "not_found") {
       const job = await rpc("figma_prepare_snapshot", {
-        fileKey, version, lastModified, paths, observedHead: args.version ? undefined : version,
+        fileKey, version, lastModified, latest, paths, observedHead: args.version ? undefined : version,
       }, token);
       if (["busy", "failed", "error"].includes(job.state)) check(job);
       let delay = 100;
@@ -105,7 +111,7 @@ async function read(tool: string, args: DesignArgs, token: string) {
       }
     }
     check(result);
-    if (result.version !== version || result.lastModified !== lastModified || result.paths !== paths ||
+    if (result.latest !== latest || result.version !== version || result.lastModified !== lastModified || result.paths !== paths ||
         (!simple && (result.data?.version !== version || result.data?.lastModified !== lastModified)) ||
         (nodeId && result.data?.document?.id !== nodeId))
       throw new ReadError("Snapshot mismatch");
@@ -121,22 +127,24 @@ async function read(tool: string, args: DesignArgs, token: string) {
       text = JSON.stringify(result.data);
     }
     return { content: [{ type: "text" as const, text }],
-      _meta: { cacheHit: hit, version, lastModified, paths, truncated, cacheSource: variant ? "projection" : "snapshot",
+      _meta: { cacheHit: hit, version, lastModified, latest, paths, truncated, cacheSource: variant ? "projection" : "snapshot",
         cacheReadMs: Date.now() - started } };
   });
+  try {
+    return await result;
+  } catch (error) {
+    // Re-probe after a racing save. Do not repeat an expensive full read
+    // against a probe that still disagrees with the actual response.
+    if (!(error instanceof RevisionMismatch) || previous !== undefined) throw error;
+    return read(tool, args, token, revision);
+  }
 }
 
 export async function getData(input: unknown, token: string, tool = dataTool.name) {
   try {
     const args: DesignArgs = tool === dataTool.name ? schema.parse(input) : input as DesignArgs;
     if (args.nodeId) args.nodeId = args.nodeId.replaceAll("-", ":");
-    try {
-      return await read(tool, args, token);
-    } catch (error) {
-      // A save can race a pinned fetch. Probe once more, never relabel a body.
-      if (!(error instanceof RevisionMismatch)) throw error;
-      return await read(tool, args, token);
-    }
+    return await read(tool, args, token);
   } catch (error) {
     const reason = error instanceof ReadError ? error.message :
       error instanceof z.ZodError ? "Invalid fileKey, nodeId or depth" : "Design cache read failed";
