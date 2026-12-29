@@ -208,6 +208,50 @@ class TestSnapshot(unittest.TestCase):
         with self.assertRaises(ValueError):
             service._rest_snapshot(path, info, "1", False, dict(tool="figma_get_file"))
 
+    def test_design_download_query(self):
+        from io import BytesIO
+        with patch.object(engine.urllib.request, "build_opener") as factory:
+            for i, (version, paths, suffix) in enumerate([
+                (None, False, ""), (None, True, "?geometry=paths"),
+                ("42", False, "?version=42"), ("42", True, "?version=42&geometry=paths"),
+            ]):
+                response = BytesIO(b"{}")
+                response.headers = {}
+                factory.return_value.open.return_value = response
+                engine.download(self.root / str(i), "file", version, "fixture", paths)
+                req = factory.return_value.open.call_args.args[0]
+                self.assertEqual(req.full_url, "https://api.figma.com/v1/files/file" + suffix)
+
+    def test_live_projection_and_pinned_projection(self):
+        stamp = "2026-01-01T00:00:00Z"
+        args = dict(fileKey="file", tool="figma_get_file_nodes", ids="1:2",
+                    plugin_data="shared", version="42", lastModified=stamp)
+        def fetch(key, token, endpoint, params, limit):
+            self.assertEqual(endpoint, "/nodes")
+            return dict(version="42", lastModified=stamp,
+                        nodes={"1:2": {"name": params.get("version", "live")}})
+        with patch.object(service, "_upstream", fetch), patch.object(service, "_variant_cache", service._BoundedLRU(16)):
+            for hit in (False, True):
+                for latest in (True, False):
+                    result = service._cache_fetch("design_variant", dict(args, latest=latest), "fixture")
+                    self.assertEqual(result["cacheHit"], hit)
+                    self.assertEqual(result["data"]["nodes"]["1:2"]["name"], "live" if latest else "42")
+            # The live request has no version query. Its flight and cache
+            # still need the observed version as well as lastModified.
+            mismatch = service._cache_fetch("design_variant", dict(args, latest=True, version="43"), "fixture")
+            self.assertEqual(mismatch["error"], "RevisionMismatch")
+
+    def test_live_rejects_wrong_full_response(self):
+        for version, modified in [("42", "2026-01-01T00:00:01Z"), ("43", "2026-01-01T00:00:00Z")]:
+            def fetch(path, key, requested, token, paths):
+                self.assertIsNone(requested)
+                path.write_bytes(engine.encode(dict(version=version, lastModified=modified, document=node(0))))
+            with patch.object(engine, "download", fetch), self.assertRaises(engine.RevisionMismatch):
+                engine.snapshot(self.root, "file", "42", "fixture", False, lambda *a: None,
+                                "2026-01-01T00:00:00Z", latest=True)
+            self.assertFalse((self.root / "42").exists())
+            self.assertFalse((self.root / "42.partial").exists())
+
     def test_projection_cache(self):
         count = []
         stamp = "2026-01-01T00:00:00Z"
@@ -251,6 +295,7 @@ class TestSnapshot(unittest.TestCase):
                 return service.dispatch("design_tree", dict(
                     {"fileKey": "file", "version": "1", "depth": 3, "lastModified": stamp}, **kwargs), token)
             self.assertEqual(read("other")["state"], "not_found")
+            self.assertEqual(read(latest=True)["state"], "not_found")
             self.assertEqual(read(lastModified="2026-01-01T00:00:01Z")["state"], "not_found")
             with self.assertRaises(ValueError):
                 read(lastModified=None)

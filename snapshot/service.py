@@ -354,7 +354,7 @@ def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
     return upgraded
 
 
-def prepare(root, key, versions, token, paths, progress, warm=False, modified=None):
+def prepare(root, key, versions, token, paths, progress, warm=False, modified=None, latest=False):
     required = {root / v for v in versions}
     dirs = []
     for v in versions:
@@ -364,7 +364,7 @@ def prepare(root, key, versions, token, paths, progress, warm=False, modified=No
             with lock:
                 reclaim(required, pressure=True)
         # snapshot rechecks actual free space before starting the download.
-        dirs.append(snapshot(root, key, v, token, paths, progress, modified))
+        dirs.append(snapshot(root, key, v, token, paths, progress, modified, latest))
     return dirs
 
 
@@ -496,7 +496,8 @@ def worker():
             ):
                 raise RuntimeError("warm budget")
             modified = params[4] if len(params) > 4 else None
-            dirs = prepare(root, key, versions, token, paths, progress, warm, modified)
+            latest = len(params) > 5 and params[5]
+            dirs = prepare(root, key, versions, token, paths, progress, warm, modified, latest)
             if len(dirs) == 2:
                 progress("comparing")
                 result = comparison(root, params, dirs, hits, started)
@@ -590,10 +591,11 @@ def _modified(value):
     return value
 
 
-def _design_namespace(ns, version, modified):
+def _design_namespace(ns, version, modified, latest=False):
     # Separate roots also isolate .partial, job/status, SQLite, checkpoint
     # and delta selection. No mutable pointer or destructive invalidation.
-    return digest(encode(["design-v2", ns, version, modified]))
+    # Every pre-1.3.2 snapshot was downloaded with an explicit version.
+    return digest(encode(["design-live-v1" if latest else "design-v2", ns, version, modified]))
 
 
 def _cache_fetch(name, a, token):
@@ -602,10 +604,13 @@ def _cache_fetch(name, a, token):
     version = valid(a["version"], _RE_VER) if "version" in a else None
     endpoint = ""
     params = {}
-    if version:
+    latest = version is None if probe else a.get("latest") is True
+    if version and not latest:
         params["version"] = version
     if probe:
         params["depth"] = 1
+        if a.get("paths"):
+            params["geometry"] = "paths"
     else:
         if not version:
             raise ValueError("pin required")
@@ -617,7 +622,7 @@ def _cache_fetch(name, a, token):
         if not any(k in params for k in ("plugin_data", "branch_data", "ids")):
             raise ValueError("not a variant")
     modified = None if probe else _modified(a.get("lastModified"))
-    identity = (_token_digest(token), key, name, endpoint, encode(params), modified)
+    identity = (_token_digest(token), key, name, endpoint, encode(params), version, modified, latest)
     with lock:
         cached = None if probe else _variant_cache.get(identity)
         if cached is not None:
@@ -644,11 +649,13 @@ def _cache_fetch(name, a, token):
                 data = _upstream(key, token, "/nodes", dict(params, ids="0:1"), 2 << 20)
         observed = valid(data.get("version"), _RE_VER)
         if version and observed != version:
+            if latest:
+                raise RevisionMismatch
             raise ValueError("version mismatch")
         actual = _modified(data.get("lastModified"))
         if modified is not None and actual != modified:
             raise RevisionMismatch
-        result = dict(state="ready", version=observed, lastModified=actual, cacheHit=False,
+        result = dict(state="ready", version=observed, lastModified=actual, latest=latest, cacheHit=False,
                       paths=params.get("geometry") == "paths")
         if probe:
             result["name"] = data.get("name")
@@ -864,8 +871,10 @@ def dispatch(name, a, token, warm=False):
     ):
         version = valid(a.get("version"), _RE_VER)
         modified = _modified(a.get("lastModified"))
-        legacy = ROOT / ns / version
-        ns = _design_namespace(ns, version, modified)
+        latest = a.get("latest") is True
+        if not latest:
+            legacy = ROOT / ns / version
+        ns = _design_namespace(ns, version, modified, latest)
     root_s = os.fspath(ROOT) + "/" + ns
     if name == "activity":
         if scheduler:
@@ -947,7 +956,7 @@ def dispatch(name, a, token, warm=False):
                     return {"state": "busy", "complete": False}
                 params = [key, list(versions), paths, list(ids)]
                 if modified is not None:
-                    params.append(modified)
+                    params.extend([modified, latest])
                 jobs[job] = {"state": "queued", "jobId": job, "complete": False}
                 pending.put_nowait((job, root, params, token, warm))
             return jobs.get(job, {"state": "queued", "jobId": job, "complete": False})
@@ -1063,7 +1072,7 @@ def dispatch(name, a, token, warm=False):
             if paths:
                 raise ValueError("geometry")
             result = design_tree(path, info, version, a.get("nodeId"), a["depth"])
-        return dict(result, lastModified=modified)
+        return dict(result, lastModified=modified, latest=latest)
     if name == "figma_get_snapshot_info":
         return dict(state="ready", **info)
     if name == "figma_download_snapshot":

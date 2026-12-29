@@ -25,20 +25,25 @@ class DesignStdio(unittest.TestCase):
             def download(path, key, version, token, paths):
                 nonlocal modified
                 calls.append((version, paths))
+                pinned = version is not None
+                version = version or current
                 if modified.endswith("02Z"):
                     modified = "2026-01-01T00:00:03Z"
                 time.sleep(0.25)
-                text = dict(id="2:3", name="Copy", type="TEXT", characters="Example" + version + "/" + modified)
+                actual = pinned_stamp if pinned else modified
+                text = dict(id="2:3", name="Copy", type="TEXT", characters="Example" + version + "/" + actual)
                 page = dict(id="1:2", name="Page", type="CANVAS", children=[text])
                 if modified.endswith("01Z"):
                     page["children"].append(dict(id="3:4", type="TEXT", name="New", characters="New"))
                 doc = dict(id="0:0", type="DOCUMENT", name="Doc", children=[page])
-                raw = engine.encode(dict(name="Demo", version=version, lastModified=modified, document=doc))
+                raw = engine.encode(dict(name="Demo", version=version, lastModified=actual, document=doc))
                 path.write_bytes(raw)
                 return engine.digest(raw)
 
+            pinned_stamp = "2026-01-01T01:02:03Z"
+
             def upstream(key, token, endpoint, params, limit):
-                return dict(name="Demo", version=params.get("version", current), lastModified=modified)
+                return dict(name="Demo", version=params.get("version", current), lastModified=pinned_stamp if "version" in params else modified)
 
             block = root / "block.mjs"
             block.write_text('globalThis.fetch=async()=>{throw Error("direct read")};')
@@ -66,7 +71,12 @@ class DesignStdio(unittest.TestCase):
                 for out in outputs:
                     response = out["result"]
                     msg = response["content"][0]["text"]
-                    self.assertIn("Example" + (current if out["id"] == 0 else expected) + "/" + modified, msg)
+                    pinned = out["id"] != 0 and "version" in options
+                    stamp = pinned_stamp if pinned else modified
+                    self.assertIn("Example" + (expected if pinned else current) + "/" + stamp, msg)
+                    self.assertEqual(response["_meta"]["lastModified"], stamp)
+                    if out["id"] != 0:
+                        self.assertEqual(json.loads(msg)["lastModified"], stamp)
                     if out["id"] == 2:
                         self.assertIsNone(json.loads(msg)["nodes"]["9:9"])
                 return [o["result"]["_meta"]["cacheHit"] for o in outputs]
@@ -85,6 +95,7 @@ class DesignStdio(unittest.TestCase):
                     self.assertTrue(all(batch("42")))
                     modified = "2026-01-01T00:00:01Z"
                     self.assertFalse(any(batch("42")))
+                    self.assertEqual(sorted(batch("42", version="42")), [False, False, True])
                     self.assertTrue(all(batch("42", version="42")))
                     current = "43"
                     self.assertFalse(any(batch("43")))
@@ -95,9 +106,9 @@ class DesignStdio(unittest.TestCase):
                     self.assertFalse(any(batch("43")))
                     self.assertTrue(all(batch("43")))
                     base = service._ns_name(service._token_digest("fixture"), "file", False)
-                    raced = service._design_namespace(base, "43", "2026-01-01T00:00:02Z")
+                    raced = service._design_namespace(base, "43", "2026-01-01T00:00:02Z", latest=True)
                     self.assertFalse((root / raced / "43").exists())
                     self.assertFalse((root / raced / "43.partial").exists())
-                    self.assertEqual(calls, [("42", False), ("42", False), ("43", False), ("43", True), ("43", False), ("43", False)])
+                    self.assertEqual(calls, [(None, False), (None, False), ("42", False), (None, False), (None, True), (None, False), (None, False)])
                 finally:
                     server.shutdown()

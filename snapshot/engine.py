@@ -119,11 +119,14 @@ def _figscan_call(op, params):
 
 
 def download(path, key, version, token, paths):
-    url = f"https://api.figma.com/v1/files/{key}?version={version}"
+    url = f"https://api.figma.com/v1/files/{key}"
+    query = [] if version is None else [f"version={version}"]
     if paths:
-        url += "&geometry=paths"
+        query.append("geometry=paths")
+    if query:
+        url += "?" + "&".join(query)
     req = urllib.request.Request(
-        url, headers={"X-Figma-Token": token, "Accept-Encoding": "gzip"}
+        url, headers={"X-Figma-Token": token, "Accept-Encoding": "gzip", "Cache-Control": "no-cache"}
     )
 
     # Never forward the credential on redirects.
@@ -1587,10 +1590,12 @@ def build_index(tmp, version):
 
 
 class RevisionMismatch(ValueError):
-    """The pinned Figma version changed between probe and download."""
+    """The Figma revision changed between probe and download."""
 
 
-def snapshot(root, key, version, token, paths, progress, expected_modified=None):
+def snapshot(root, key, version, token, paths, progress, expected_modified=None, latest=False):
+    if latest and not expected_modified:
+        raise ValueError("latest snapshot requires a revision")
     dest = root / version
     if dest.exists():
         if expected_modified is not None:
@@ -1610,10 +1615,16 @@ def snapshot(root, key, version, token, paths, progress, expected_modified=None)
         progress("downloading", version)
         raw = tmp / "file.json"
         started = time.monotonic()
-        sha = download(raw, key, version, token, paths)
+        # The observed ID validates the body but cannot select the live view.
+        sha = download(raw, key, None if latest else version, token, paths)
         progress("indexing", version)
         indexing = time.monotonic()
-        info = build_index(tmp, version)
+        try:
+            info = build_index(tmp, version)
+        except ValueError as exc:
+            if latest and "wrong version or incomplete file" in str(exc):
+                raise RevisionMismatch from exc
+            raise
         # The scanner reads the actual file envelope. Reject a racing save
         # before the atomic rename, so no reader can ever see the wrong index.
         if expected_modified is not None and (
