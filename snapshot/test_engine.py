@@ -190,6 +190,31 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(r["coverage"], coverage)
             self.assertEqual(r["modified"], 3 if "0" in scope else 2)
 
+    def test_design_tree(self):
+        ns = self.root / service._ns_name(service._token_digest("test"), "file", False)
+        ns.mkdir()
+        with patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent), patch.object(service, "scheduler", None):
+            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 1500)))))
+            info.update(geometry=False, bytes=(ns / "1/file.json").stat().st_size)
+            (ns / "1/info.json").write_bytes(engine.encode(info))
+            def read(token="test", **kwargs):
+                return service.dispatch("design_tree", dict(
+                    {"fileKey": "file", "version": "1", "depth": 3}, **kwargs), token)
+            self.assertEqual(read("other")["state"], "not_found")
+            self.assertEqual(read(paths=True)["state"], "not_found")
+            self.assertEqual(read(version="2")["state"], "not_found")
+            self.assertEqual(read(nodeId="9999")["state"], "missing")
+            page = read(depth=1)
+            self.assertFalse(page["truncated"])
+            self.assertNotIn("children", page["data"]["document"]["children"][0])
+            data = read()
+            self.assertTrue(data["truncated"])
+            self.assertLess(len(engine.encode(data)), 1024 * 1024)
+            nid = data["omitted"][0]
+            self.assertEqual(read(nodeId=nid)["data"]["document"]["id"], nid)
+            with self.assertRaises(ValueError):
+                service.design_tree(ns / "1", info, "2", None, 1)
+
     def test_node_read(self):
         ns = self.root / engine.digest(
             engine.encode([engine.digest(b"test"), "file", False])
@@ -243,6 +268,9 @@ class TestSnapshot(unittest.TestCase):
         b = build("2", "much longer 交易")
         c = build("3", "x")
         for v in [b, c]:
+            info = dict(version=v.name, geometry=False, bytes=(v / "file.json").stat().st_size)
+            data = service.design_tree(v, info, v.name, "3", 0)
+            self.assertEqual(data["data"]["document"]["characters"], "unchanged")
             self.assertTrue((v / "index.db").samefile(a / "index.db"))
             with (
                 contextlib.closing(engine.connect(v)) as db,

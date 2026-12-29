@@ -6,3 +6,6 @@
 !src/
 src/*
 !src/snapshots.ts
+!src/data.ts
+!src/compat/
+!src/compat/**

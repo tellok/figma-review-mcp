@@ -4,9 +4,19 @@ Standalone read-only MCP server using the official TypeScript MCP SDK and the [F
 
 ## Run
 
-Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. The four standalone tools are `figma_get_comments`, `figma_get_file_versions`, `figma_get_file` and `figma_get_file_nodes`. The last two accept a pinned version. Direct reads have a 6 MiB limit.
+Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. The four direct REST tools are `figma_get_comments`, `figma_get_file_versions`, `figma_get_file` and `figma_get_file_nodes`. The last two accept a pinned version. Direct reads have a 6 MiB limit.
 
-For all ten tools, follow the [worker guide](snapshot/README.md). On an ARM64 Mac with Go and Docker Desktop, `sh ops/build.sh` checks the builder, builds both images and runs the worker tests. Transfer images with docker save/load. Never build on the gateway host. Keep the existing cache directory and private IPC mount. Retain the previous images, compose file, registry and tool allowlist for rollback. Use the gateway name `figma-review`. The worker reuses existing indexes, result IDs and cache namespaces.
+For all eleven tools, follow the [worker guide](snapshot/README.md). On an ARM64 Mac with Go and Docker Desktop, `sh ops/build.sh` checks the builder, builds both images and runs the worker tests. Transfer images with docker save/load. Never build on the gateway host. Keep the existing cache directory and private IPC mount. Retain the previous images, compose file, registry and tool allowlist for rollback. Use the gateway name `figma-review`. The worker reuses existing indexes, result IDs and cache namespaces.
+
+## get_figma_data
+
+Map the gateway tool directly to `get_figma_data(fileKey, nodeId?, depth?)`. It returns one MCP text item with metadata, nodes and globalVars. YAML is the default. Set OUTPUT_FORMAT=json for indented JSON. Node IDs accept URL hyphens and instance paths. Positive depth counts edges from the document or selected node. Failures set isError and start with "Error fetching file:".
+
+A shallow live file read checks access and the current version on every call. Overlapping requests share work within the same credential. The resident worker reads the matching paths=false snapshot using its delta-aware index. Cold calls enqueue snapshot preparation. Scoped misses and standalone calls use version-pinned REST. Whole-file misses wait up to 30 seconds for indexing before falling back. A failed version check never serves cached content.
+
+Reads are bounded to 1,200 nodes, 64 levels and 512 KiB of formatted design text. Large attributes, component dictionaries or subtrees can produce metadata.truncated. Retry with a specific nodeId from nodes or metadata.omittedNodeIds and a smaller depth. The omitted list is a sample. Oversized REST responses are retried at depth one when possible. If even the shallow read exceeds 2 MiB the tool returns a size error. Scoped component metadata is limited to indexed references.
+
+The extractor in src/compat is adapted from [Figma Context MCP v0.6.4](https://github.com/GLips/Figma-Context-MCP/tree/v0.6.4/src) under its included MIT license. Imports are relative, the truthiness helper is local, and the image downloader is excluded. The adapter runs no upstream server or telemetry.
 
 ## Review
 

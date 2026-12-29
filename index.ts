@@ -1,3 +1,4 @@
+import { dataTool, getData } from "./src/data.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -54,6 +55,7 @@ const catalog = [
     inputSchema: zodToJsonSchema(schema.strict(), { target: "openApi3", $refStrategy: "none" }),
   })),
   ...snapshotTools,
+  dataTool,
 ];
 async function rest(name: string, args: unknown) {
   const [suffix, , schema] = routes[name];
@@ -107,6 +109,7 @@ server.setRequestHandler(
   CallToolRequestSchema,
   async ({ params: { name, arguments: args } }) => {
     if (!catalog.some((t) => t.name === name)) throw Error("Unknown tool");
+    if (name === dataTool.name) return getData(args, apiKey);
     const result = Object.hasOwn(routes, name)
       ? await rest(name, args)
       : await snapshotRequest(name, args, apiKey);

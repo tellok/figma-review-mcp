@@ -162,7 +162,7 @@ export async function activity(args: unknown, token: string) {
 
 const rpcAgent = new Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 4 });
 
-function rpc(
+export function rpc(
   name: string,
   args: unknown,
   token: string,

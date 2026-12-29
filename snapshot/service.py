@@ -552,6 +552,84 @@ def valid(s, pattern):
     return s
 
 
+def design_tree(path, info, version, node_id, depth):
+    """Read only indexed attributes, using the same displacement view as comparisons."""
+    if info.get("version") != version or info.get("geometry") is not False:
+        raise ValueError("snapshot mismatch")
+    if node_id is not None:
+        valid(node_id, _RE_NID)
+    if type(depth) is not int or not 0 <= depth <= 64:
+        raise ValueError("depth")
+    truncated = False
+    remaining = 480000
+    references = set()
+    with contextlib.closing(connect(path)) as db, (path / "file.json").open("rb") as raw:
+        root = db.execute("SELECT * FROM nodes WHERE pos=1").fetchone()
+        shift = root["displacement"] if "displacement" in root.keys() else 0
+        start, stop = root["start"] + shift, root["stop"] + shift
+        # The file envelope contains component and style dictionaries. Never
+        # deserialize the intervening document or borrow another version's maps.
+        meta = {}
+        if 0 <= start < stop <= info["bytes"] and start + info["bytes"] - stop <= 320000:
+            prefix = raw.read(start)
+            raw.seek(stop)
+            meta = json.loads(prefix + b'null' + raw.read(320001))
+            if meta.get("version") != version:
+                raise ValueError("version")
+        else:
+            truncated = True
+
+        trees = []
+        queue = [(node_id or root["id"], trees, 0)]
+        omitted = []
+        for nid, siblings, level in queue:
+            row = db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+            if row is None:
+                if level == 0:
+                    return {"state": "missing", "version": version}
+                raise ValueError("broken child")
+            size = row["prefix_end"] - row["start"] + row["stop"] - row["suffix_start"]
+            if size > remaining or len(row["children"] or b"") > 512000:
+                truncated = True
+                omitted.append(nid)
+                siblings.append(dict(id=nid, type=row["kind"], name=(row["name"] or "")[:100]))
+                continue
+            remaining -= size
+            obj = attributes(raw, row)
+            if obj["id"] != nid:
+                raise ValueError("index mismatch")
+            children = obj.pop("children", [])
+            if obj.get("visible") is False and level:
+                continue
+            siblings.append(obj)
+            if obj.get("componentId"):
+                references.add(obj["componentId"])
+            if obj.get("type") in ("COMPONENT", "COMPONENT_SET"):
+                references.add(nid)
+            if children and level < depth:
+                room = 1200 - len(queue)
+                obj["children"] = []
+                queue.extend((i, obj["children"], level + 1) for i in children[:room])
+                if len(children) > room:
+                    truncated = True
+                    omitted.extend(children[room:room + 32])
+            elif children and level == 64:
+                truncated = True
+                omitted.extend(children[:32])
+        document = trees[0]
+        if not node_id:
+            document.setdefault("children", [])
+        result = dict(document=document, styles=meta.get("styles", {}))
+        for field in ("components", "componentSets"):
+            entries = meta.get(field, {})
+            if node_id:
+                entries = {k: v for k, v in entries.items() if k in references}
+                references.update(v.get("componentSetId") for v in entries.values())
+            result[field] = entries
+        return dict(state="ready", version=version, paths=False, data=result,
+                    truncated=truncated, omitted=omitted[:32])
+
+
 def dispatch(name, a, token, warm=False):
     expire()
     if name == "figma_download_snapshot" and a.get("ticket"):
@@ -750,6 +828,10 @@ def dispatch(name, a, token, warm=False):
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
     _touch_throttled(path, st_dir, now)
     info = _read_version_info_cached(path)
+    if name == "design_tree":
+        if paths:
+            raise ValueError("geometry")
+        return design_tree(path, info, version, a.get("nodeId"), a["depth"])
     if name == "figma_get_snapshot_info":
         return dict(state="ready", **info)
     if name == "figma_download_snapshot":

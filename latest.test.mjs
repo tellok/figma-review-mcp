@@ -54,3 +54,64 @@ test('version diff contract has bounded pages and an export mode', async () => {
         assert.deepEqual(inputSchema.properties.view.enum,['page','summary','export']);
     }
 });
+
+import {dataTool, getData} from './dist/src/data.js';
+import yaml from 'js-yaml';
+
+test('get_figma_data checks live access, coalesces and pins cold reads', async t => {
+    const dir=mkdtempSync(tmpdir()+'/data-');
+    const env={...process.env}, original=globalThis.fetch;
+    process.env.SNAPSHOT_SOCKET=dir+'/data.sock';
+    delete process.env.OUTPUT_FORMAT;
+    const args={fileKey:'file',nodeId:'I1-2;3-4',depth:1};
+    const id='I1:2;3:4';
+    const document={id,type:'FRAME',name:'Card',children:[
+        {id:'5:6',type:'TEXT',name:'Label',characters:'Hello'},
+        {id:'7:8',type:'TEXT',name:'Hidden',visible:false}
+    ]};
+    const calls=[], reads=[];
+    let version='1', mode='ready';
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req) body+=chunk;
+        const {name,args}=JSON.parse(body);
+        reads.push([name,args,req.headers['x-figma-token']]);
+        res.end(JSON.stringify({state:mode,version:mode==='ready'?args.version:'0',
+            paths:false,data:{document},truncated:args.version==='2',omitted:['9:1']}));
+    });
+    t.after(()=>{globalThis.fetch=original;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
+    await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
+    globalThis.fetch=async(url,options)=>{
+        calls.push([new URL(url),options.headers['X-Figma-Token']]);
+        if(version==='403') return new Response('private',{status:403});
+        return Response.json({name:'Demo',version,nodes:{[id]:{document}}});
+    };
+    const call=(token='one')=>getData(args,token);
+    assert.deepEqual(Object.keys(dataTool.inputSchema.properties),['fileKey','nodeId','depth']);
+    const results=await Promise.all([call(),call(),call('two')]);
+    assert.equal(calls.length,2);
+    assert.equal(reads.length,2);
+    assert.deepEqual(reads.map(r=>r[2]).sort(),['one','two']);
+    assert.equal(reads[0][1].paths,false);
+    assert.equal(reads[0][1].nodeId,id);
+    const output=yaml.load(results[0].content[0].text);
+    assert.deepEqual(output.metadata,{name:'Demo',components:{},componentSets:{}});
+    assert.equal(output.nodes[0].children.length,1);
+    assert.equal(output.nodes[0].children[0].text,'Hello');
+    version='2';
+    process.env.OUTPUT_FORMAT='json';
+    assert.equal(JSON.parse((await call()).content[0].text).metadata.truncated,true);
+    assert.equal(reads.at(-1)[1].version,'2');
+    mode='not_found';
+    await call();
+    assert.equal(reads.at(-1)[0],'figma_prepare_snapshot');
+    assert.equal(calls.at(-1)[0].searchParams.get('version'),'2');
+    assert.equal(calls.at(-1)[0].searchParams.get('ids'),id);
+    const count=reads.length;
+    version='403';
+    const err=await call();
+    assert.ok(err.isError);
+    assert.match(err.content[0].text,/^Error fetching file: .*403$/);
+    assert.equal(reads.length,count);
+    assert.ok((await getData({...args,paths:true},'one')).isError);
+});
