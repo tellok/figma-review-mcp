@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.3.0
+
+### Minor Changes
+
+- cc3316f: Add get_figma_data with live version checks, bounded indexed subtree reads and Acuvity-compatible YAML or JSON extraction. Route figma_get_file and figma_get_file_nodes through the resident cache. All design reads require the paired worker and SNAPSHOT_SOCKET.
+
 ## 1.2.4
 
 ### Patch Changes

@@ -99,7 +99,7 @@ async function metadata(name: string, args: unknown) {
   return result;
 }
 const server = new Server(
-  { name: "figma-review", version: "1.2.4" },
+  { name: "figma-review", version: "1.3.0" },
   { capabilities: { tools: {} } },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
