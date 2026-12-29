@@ -18,6 +18,7 @@ export const dataTool = {
 };
 
 class ReadError extends Error {}
+class RevisionMismatch extends ReadError {}
 const inFlight = new Map<string, Promise<unknown>>();
 function share<T>(key: string, read: () => Promise<T>): Promise<T> {
   const pending = inFlight.get(key);
@@ -49,6 +50,7 @@ type DesignArgs = Args & {
 };
 
 function check(result: Record<string, any>) {
+  if (result.error === "RevisionMismatch") throw new RevisionMismatch("Figma changed during read");
   if (result.state === "missing") throw new ReadError("Node not found");
   if (result.state === "too_large")
     throw new ReadError("truncated: response too large, specify smaller ids or depth");
@@ -69,12 +71,14 @@ async function read(tool: string, args: DesignArgs, token: string) {
   const head = await share(JSON.stringify(["head", token, fileKey, args.version]),
     () => rpc("design_head", { fileKey, version: args.version }, token));
   check(head);
-  const version = head.version;
+  const { version, lastModified } = head;
+  if (!z.string().datetime({ offset: true }).safeParse(lastModified).success)
+    throw new ReadError("Invalid Figma lastModified");
   if (typeof version !== "string" || !/^\d{1,40}$/.test(version) ||
       (args.version !== undefined && args.version !== version))
     throw new ReadError("Figma version mismatch");
   const nodeIds = nodeId ? [nodeId] : ids?.replaceAll("-", ":").split(",").slice(0, 32) ?? [];
-  const request = { ...args, tool, version, paths, nodeIds,
+  const request = { ...args, tool, version, lastModified, paths, nodeIds,
     depth: simple ? Math.min(64, depth === 0 && !nodeId ? 1 : depth ?? 64) : depth };
   // Figma's file-level ids include ancestors and dependencies. Cache these
   // exact projections and plugin/branch extensions separately from snapshots.
@@ -89,7 +93,7 @@ async function read(tool: string, args: DesignArgs, token: string) {
       await activity({fileKey, paths, nodeIds, head: args.version ? undefined : version}, token);
     } else if (result.state === "not_found") {
       const job = await rpc("figma_prepare_snapshot", {
-        fileKey, version, paths, observedHead: args.version ? undefined : version,
+        fileKey, version, lastModified, paths, observedHead: args.version ? undefined : version,
       }, token);
       if (["busy", "failed", "error"].includes(job.state)) check(job);
       let delay = 100;
@@ -101,8 +105,8 @@ async function read(tool: string, args: DesignArgs, token: string) {
       }
     }
     check(result);
-    if (result.version !== version || result.paths !== paths ||
-        (!simple && result.data?.version !== version) ||
+    if (result.version !== version || result.lastModified !== lastModified || result.paths !== paths ||
+        (!simple && (result.data?.version !== version || result.data?.lastModified !== lastModified)) ||
         (nodeId && result.data?.document?.id !== nodeId))
       throw new ReadError("Snapshot mismatch");
     let text: string;
@@ -117,7 +121,7 @@ async function read(tool: string, args: DesignArgs, token: string) {
       text = JSON.stringify(result.data);
     }
     return { content: [{ type: "text" as const, text }],
-      _meta: { cacheHit: hit, version, paths, truncated, cacheSource: variant ? "projection" : "snapshot",
+      _meta: { cacheHit: hit, version, lastModified, paths, truncated, cacheSource: variant ? "projection" : "snapshot",
         cacheReadMs: Date.now() - started } };
   });
 }
@@ -126,7 +130,13 @@ export async function getData(input: unknown, token: string, tool = dataTool.nam
   try {
     const args: DesignArgs = tool === dataTool.name ? schema.parse(input) : input as DesignArgs;
     if (args.nodeId) args.nodeId = args.nodeId.replaceAll("-", ":");
-    return await read(tool, args, token);
+    try {
+      return await read(tool, args, token);
+    } catch (error) {
+      // A save can race a pinned fetch. Probe once more, never relabel a body.
+      if (!(error instanceof RevisionMismatch)) throw error;
+      return await read(tool, args, token);
+    }
   } catch (error) {
     const reason = error instanceof ReadError ? error.message :
       error instanceof z.ZodError ? "Invalid fileKey, nodeId or depth" : "Design cache read failed";

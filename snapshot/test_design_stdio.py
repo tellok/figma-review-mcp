@@ -20,19 +20,25 @@ class DesignStdio(unittest.TestCase):
             sock = str(root / "ipc")
             calls = []
             current = "42"
+            modified = "2026-01-01T00:00:00Z"
 
             def download(path, key, version, token, paths):
+                nonlocal modified
                 calls.append((version, paths))
+                if modified.endswith("02Z"):
+                    modified = "2026-01-01T00:00:03Z"
                 time.sleep(0.25)
-                text = dict(id="2:3", name="Copy", type="TEXT", characters="Example" + version)
+                text = dict(id="2:3", name="Copy", type="TEXT", characters="Example" + version + "/" + modified)
                 page = dict(id="1:2", name="Page", type="CANVAS", children=[text])
+                if modified.endswith("01Z"):
+                    page["children"].append(dict(id="3:4", type="TEXT", name="New", characters="New"))
                 doc = dict(id="0:0", type="DOCUMENT", name="Doc", children=[page])
-                raw = engine.encode(dict(name="Demo", version=version, document=doc))
+                raw = engine.encode(dict(name="Demo", version=version, lastModified=modified, document=doc))
                 path.write_bytes(raw)
                 return engine.digest(raw)
 
             def upstream(key, token, endpoint, params, limit):
-                return dict(name="Demo", version=params.get("version", current))
+                return dict(name="Demo", version=params.get("version", current), lastModified=modified)
 
             block = root / "block.mjs"
             block.write_text('globalThis.fetch=async()=>{throw Error("direct read")};')
@@ -60,7 +66,7 @@ class DesignStdio(unittest.TestCase):
                 for out in outputs:
                     response = out["result"]
                     msg = response["content"][0]["text"]
-                    self.assertIn("Example" + (current if out["id"] == 0 else expected), msg)
+                    self.assertIn("Example" + (current if out["id"] == 0 else expected) + "/" + modified, msg)
                     if out["id"] == 2:
                         self.assertIsNone(json.loads(msg)["nodes"]["9:9"])
                 return [o["result"]["_meta"]["cacheHit"] for o in outputs]
@@ -77,10 +83,21 @@ class DesignStdio(unittest.TestCase):
                 try:
                     self.assertFalse(any(batch("42")))
                     self.assertTrue(all(batch("42")))
+                    modified = "2026-01-01T00:00:01Z"
+                    self.assertFalse(any(batch("42")))
+                    self.assertTrue(all(batch("42", version="42")))
                     current = "43"
                     self.assertFalse(any(batch("43")))
                     self.assertTrue(all(batch("42", version="42")))
                     batch("43", geometry="paths")
-                    self.assertEqual(calls, [("42", False), ("43", False), ("43", True)])
+                    modified = "2026-01-01T00:00:02Z"
+                    # A save during the first download must discard that build.
+                    self.assertFalse(any(batch("43")))
+                    self.assertTrue(all(batch("43")))
+                    base = service._ns_name(service._token_digest("fixture"), "file", False)
+                    raced = service._design_namespace(base, "43", "2026-01-01T00:00:02Z")
+                    self.assertFalse((root / raced / "43").exists())
+                    self.assertFalse((root / raced / "43.partial").exists())
+                    self.assertEqual(calls, [("42", False), ("42", False), ("43", False), ("43", True), ("43", False), ("43", False)])
                 finally:
                     server.shutdown()

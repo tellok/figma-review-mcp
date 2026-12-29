@@ -70,7 +70,7 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
         {id:'7:8',type:'TEXT',name:'Hidden',visible:false}
     ]};
     const calls=[], reads=[];
-    let version='1', mode='ready';
+    let version='1', mode='ready', lastModified='2026-01-01T00:00:00Z';
     const server=createServer(async(req,res)=>{
         let body='';
         for await(const chunk of req) body+=chunk;
@@ -78,12 +78,12 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
         if(name==='design_head') {
             calls.push(args);
             return res.end(JSON.stringify(version==='403'?{state:'error',status:403}:
-                {state:'ready',name:'Demo',version}));
+                {state:'ready',name:'Demo',version,lastModified}));
         }
         if(args.waiting) mode='ready';
         reads.push([name,args,req.headers['x-figma-token']]);
         res.end(JSON.stringify({state:mode,version:mode==='ready'?args.version:'0',
-            cacheHit:true,paths:args.paths,data:{document,version:args.version},truncated:args.version==='2',omitted:['9:1']}));
+            cacheHit:true,lastModified:args.lastModified,paths:args.paths,data:{document,version:args.version,lastModified:args.lastModified},truncated:args.version==='2',omitted:['9:1']}));
     });
     t.after(()=>{globalThis.fetch=original;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
     await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
@@ -124,6 +124,11 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
     assert.equal(reads.at(-2)[1].plugin_data,'shared');
     assert.equal(reads.at(-2)[1].branch_data,true);
     assert.equal(reads.at(-2)[1].version,'2');
+    assert.equal(reads.at(-2)[1].lastModified,lastModified);
+    lastModified=undefined;
+    assert.ok((await call()).isError);
+    lastModified='2026-01-01T00:00:02Z';
+    assert.equal((await call())._meta.lastModified,lastModified);
     const count=reads.length;
     version='403';
     const err=await call();
@@ -135,4 +140,45 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
     for(const tool of ['get_figma_data','figma_get_file','figma_get_file_nodes'])
         assert.ok((await getData({fileKey:'file'},'one',tool)).isError);
     assert.equal(direct,0);
+});
+
+test('overlapping reads of the same version cannot share different revisions', async t => {
+    const dir=mkdtempSync(tmpdir()+'/revisions-');
+    const original=process.env.SNAPSHOT_SOCKET;
+    process.env.SNAPSHOT_SOCKET=dir+'/test.sock';
+    const old='2026-01-01T00:00:00.001Z', current='2026-01-01T00:00:00.002Z';
+    let stamp=old, notify, release;
+    const started=new Promise(resolve=>{notify=resolve;});
+    const held=new Promise(resolve=>{release=resolve;});
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req) body+=chunk;
+        const {name,args}=JSON.parse(body);
+        const common={state:'ready',version:'42',paths:false};
+        if(name==='design_head') return res.end(JSON.stringify({...common,lastModified:stamp}));
+        if(args.lastModified===old) {
+            notify();
+            await held;
+        }
+        res.end(JSON.stringify({...common,lastModified:args.lastModified,
+            data:{version:'42',lastModified:args.lastModified,document:{name:args.lastModified}}}));
+    });
+    t.after(()=>{
+        release();
+        server.close();
+        if(original===undefined) delete process.env.SNAPSHOT_SOCKET;
+        else process.env.SNAPSHOT_SOCKET=original;
+        rmSync(dir,{recursive:true,force:true});
+    });
+    await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
+    const read=()=>getData({fileKey:'file'},'fixture','figma_get_file');
+    const first=read();
+    await started;
+    stamp=current;
+    const timer=setTimeout(release,2000);
+    const second=await read();
+    release();
+    clearTimeout(timer);
+    assert.equal(JSON.parse(second.content[0].text).document.name,current);
+    assert.equal(JSON.parse((await first).content[0].text).document.name,old);
 });

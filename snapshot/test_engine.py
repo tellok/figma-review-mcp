@@ -26,12 +26,12 @@ class TestSnapshot(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def build(self, v, tree):
+    def build(self, v, tree, **meta):
         dest = self.root / v
         dest.mkdir()
         raw = dest / "file.json"
         raw.write_text(
-            json.dumps({"version": v, "document": tree, "styles": {"x": [1, 2]}})
+            json.dumps({"version": v, "document": tree, "styles": {"x": [1, 2]}, **meta})
         )
         with contextlib.closing(sqlite3.connect(dest / "index.db")) as db:
             return engine.index_file(raw, db, v)
@@ -210,11 +210,12 @@ class TestSnapshot(unittest.TestCase):
 
     def test_projection_cache(self):
         count = []
+        stamp = "2026-01-01T00:00:00Z"
         def fetch(key, token, endpoint, params, limit):
             count.append((endpoint, params))
-            return dict(version=params.get("version", "1"), document={})
+            return dict(version=params.get("version", "1"), lastModified=stamp, document={})
         args = dict(fileKey="file", tool="figma_get_file", version="1",
-                    branch_data=True, plugin_data="shared", ids="1:2")
+                    branch_data=True, plugin_data="shared", ids="1:2", lastModified=stamp)
         with patch.object(service, "_upstream", fetch), patch.object(service, "_variant_cache", service._BoundedLRU(16)):
             def read(token="a", **changes):
                 return service._cache_fetch("design_variant", dict(args, **changes), token)
@@ -229,6 +230,12 @@ class TestSnapshot(unittest.TestCase):
             for _ in range(2):
                 service._cache_fetch("design_head", dict(fileKey="file"), "a")
             self.assertEqual(len(count), 7)
+            stamp = "2026-01-01T00:00:01Z"
+            self.assertFalse(read(lastModified=stamp)["cacheHit"])
+            self.assertTrue(read(lastModified=stamp)["cacheHit"])
+            self.assertEqual(read(lastModified="2026-01-01T00:00:02Z")["error"], "RevisionMismatch")
+            with patch.object(service, "_upstream", return_value=dict(version="1")):
+                self.assertEqual(service._cache_fetch("design_head", dict(fileKey="file"), "a")["state"], "error")
             with patch.object(service, "_upstream", return_value=dict(version="3", document={})):
                 self.assertEqual(read(version="4")["state"], "error")
 
@@ -236,13 +243,17 @@ class TestSnapshot(unittest.TestCase):
         ns = self.root / service._ns_name(service._token_digest("test"), "file", False)
         ns.mkdir()
         with patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent), patch.object(service, "scheduler", None):
-            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 8000)))))
+            stamp = "2026-01-01T00:00:00Z"
+            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 8000)))), lastModified=stamp)
             info.update(geometry=False, bytes=(ns / "1/file.json").stat().st_size)
             (ns / "1/info.json").write_bytes(engine.encode(info))
             def read(token="test", **kwargs):
                 return service.dispatch("design_tree", dict(
-                    {"fileKey": "file", "version": "1", "depth": 3}, **kwargs), token)
+                    {"fileKey": "file", "version": "1", "depth": 3, "lastModified": stamp}, **kwargs), token)
             self.assertEqual(read("other")["state"], "not_found")
+            self.assertEqual(read(lastModified="2026-01-01T00:00:01Z")["state"], "not_found")
+            with self.assertRaises(ValueError):
+                read(lastModified=None)
             self.assertEqual(read(paths=True)["state"], "not_found")
             self.assertEqual(read(version="2")["state"], "not_found")
             self.assertEqual(read(nodeId="9999")["state"], "missing")

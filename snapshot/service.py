@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future
+from datetime import datetime
 from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,7 @@ from pathlib import Path
 from aggregate import report
 from engine import (
     RESERVE,
+    RevisionMismatch,
     _auto_migrate_enabled,
     _db_has_main_spans,
     active_index_dir,
@@ -352,7 +354,7 @@ def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
     return upgraded
 
 
-def prepare(root, key, versions, token, paths, progress, warm=False):
+def prepare(root, key, versions, token, paths, progress, warm=False, modified=None):
     required = {root / v for v in versions}
     dirs = []
     for v in versions:
@@ -362,7 +364,7 @@ def prepare(root, key, versions, token, paths, progress, warm=False):
             with lock:
                 reclaim(required, pressure=True)
         # snapshot rechecks actual free space before starting the download.
-        dirs.append(snapshot(root, key, v, token, paths, progress))
+        dirs.append(snapshot(root, key, v, token, paths, progress, modified))
     return dirs
 
 
@@ -469,7 +471,7 @@ def worker():
 
         try:
             key, versions, paths = params[:3]
-            if len(params) > 4:
+            if len(params) > 4 and params[4] == "aggregate":
                 progress("summarizing")
                 result = json.loads((root / (job + ".json")).read_bytes().decode())
                 temp = root / (job + ".gz.tmp")
@@ -493,7 +495,8 @@ def worker():
                 or scheduler.after.get(token, 0) > time.monotonic()
             ):
                 raise RuntimeError("warm budget")
-            dirs = prepare(root, key, versions, token, paths, progress, warm)
+            modified = params[4] if len(params) > 4 else None
+            dirs = prepare(root, key, versions, token, paths, progress, warm, modified)
             if len(dirs) == 2:
                 progress("comparing")
                 result = comparison(root, params, dirs, hits, started)
@@ -576,6 +579,23 @@ def _upstream(key, token, endpoint, params, limit):
         return json.loads(body)
 
 
+def _modified(value):
+    # Preserve the original precision. Never round different edits together.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        value,
+    ):
+        raise ValueError("invalid lastModified")
+    datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value
+
+
+def _design_namespace(ns, version, modified):
+    # Separate roots also isolate .partial, job/status, SQLite, checkpoint
+    # and delta selection. No mutable pointer or destructive invalidation.
+    return digest(encode(["design-v2", ns, version, modified]))
+
+
 def _cache_fetch(name, a, token):
     key = valid(a["fileKey"], _RE_KEY)
     probe = name == "design_head"
@@ -596,7 +616,8 @@ def _cache_fetch(name, a, token):
                 params[field] = str(value).lower() if isinstance(value, bool) else value
         if not any(k in params for k in ("plugin_data", "branch_data", "ids")):
             raise ValueError("not a variant")
-    identity = (_token_digest(token), key, name, endpoint, encode(params))
+    modified = None if probe else _modified(a.get("lastModified"))
+    identity = (_token_digest(token), key, name, endpoint, encode(params), modified)
     with lock:
         cached = None if probe else _variant_cache.get(identity)
         if cached is not None:
@@ -624,7 +645,10 @@ def _cache_fetch(name, a, token):
         observed = valid(data.get("version"), _RE_VER)
         if version and observed != version:
             raise ValueError("version mismatch")
-        result = dict(state="ready", version=observed, cacheHit=False,
+        actual = _modified(data.get("lastModified"))
+        if modified is not None and actual != modified:
+            raise RevisionMismatch
+        result = dict(state="ready", version=observed, lastModified=actual, cacheHit=False,
                       paths=params.get("geometry") == "paths")
         if probe:
             result["name"] = data.get("name")
@@ -641,6 +665,8 @@ def _cache_fetch(name, a, token):
         result = dict(state="error", status=exc.code)
         if exc.code == 429 and scheduler:
             scheduler.backoff(token, exc.headers.get("Retry-After"))
+    except RevisionMismatch:
+        result = dict(state="error", error="RevisionMismatch")
     except OverflowError:
         result = dict(state="too_large", truncated=True)
     except Exception:
@@ -665,8 +691,8 @@ def _rest_snapshot(path, info, version, paths, a):
         except RecursionError:
             # Extremely deep small files still need indexed depth limiting.
             return _rest_snapshot(path, info, version, paths, dict(a, depth=64))
-        if data.get("version") != version:
-            raise ValueError("version")
+        if data.get("version") != version or data.get("lastModified") != info.get("lastModified"):
+            raise RevisionMismatch
         return dict(state="ready", cacheHit=True, data=data, version=version, paths=paths)
 
     ids = list(dict.fromkeys(a["ids"].replace("-", ":").split(","))) if nodes else [None]
@@ -700,6 +726,8 @@ def _rest_snapshot(path, info, version, paths, a):
             data.update(meta)
             data.update(item["data"])
     data["version"] = version
+    if "lastModified" in info:
+        data["lastModified"] = info["lastModified"]
     if truncated:
         data.update(truncated=True, omittedNodeIds=omitted[:32],
                     hint="Use figma_get_file_nodes with smaller ids batches and depth.")
@@ -737,8 +765,8 @@ def design_tree(path, info, version, node_id, depth, paths=False, rest=False):
             prefix = raw.read(start)
             raw.seek(stop)
             meta = json.loads(prefix + b'null' + raw.read(320001))
-            if meta.get("version") != version:
-                raise ValueError("version")
+            if meta.get("version") != version or meta.get("lastModified") != info.get("lastModified"):
+                raise RevisionMismatch
         else:
             truncated = True
 
@@ -829,6 +857,15 @@ def dispatch(name, a, token, warm=False):
     key = valid(a.get("fileKey"), _RE_KEY)
     paths = bool(a.get("paths", False))
     ns = _ns_name(_token_digest(token), key, paths)
+    modified = None
+    legacy = None
+    if name in ("design_tree", "design_rest") or (
+        name == "figma_prepare_snapshot" and "lastModified" in a
+    ):
+        version = valid(a.get("version"), _RE_VER)
+        modified = _modified(a.get("lastModified"))
+        legacy = ROOT / ns / version
+        ns = _design_namespace(ns, version, modified)
     root_s = os.fspath(ROOT) + "/" + ns
     if name == "activity":
         if scheduler:
@@ -909,6 +946,8 @@ def dispatch(name, a, token, warm=False):
                 if pending.full():
                     return {"state": "busy", "complete": False}
                 params = [key, list(versions), paths, list(ids)]
+                if modified is not None:
+                    params.append(modified)
                 jobs[job] = {"state": "queued", "jobId": job, "complete": False}
                 pending.put_nowait((job, root, params, token, warm))
             return jobs.get(job, {"state": "queued", "jobId": job, "complete": False})
@@ -996,6 +1035,14 @@ def dispatch(name, a, token, warm=False):
 
     version = valid(a.get("version"), _RE_VER)
     path = Path(root_s) / version
+    if legacy is not None and not path.exists() and legacy.is_dir():
+        # A matching legacy/prewarmed snapshot remains usable in place.
+        # Never trust its version-only preparation or comparison status.
+        with contextlib.suppress(OSError, ValueError):
+            old = _read_version_info_cached(legacy)
+            if (old.get("version") == version and old.get("geometry") is paths
+                    and old.get("lastModified") == modified):
+                path = legacy
     st_dir = _stat_or_none(path)
     if st_dir is None or not path.is_dir():
         if name in ("design_tree", "design_rest") and a.get("waiting"):
@@ -1007,12 +1054,16 @@ def dispatch(name, a, token, warm=False):
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
     _touch_throttled(path, st_dir, now)
     info = _read_version_info_cached(path)
-    if name == "design_rest":
-        return _rest_snapshot(path, info, version, paths, a)
-    if name == "design_tree":
-        if paths:
-            raise ValueError("geometry")
-        return design_tree(path, info, version, a.get("nodeId"), a["depth"])
+    if name in ("design_tree", "design_rest"):
+        if info.get("lastModified") != modified:
+            raise RevisionMismatch
+        if name == "design_rest":
+            result = _rest_snapshot(path, info, version, paths, a)
+        else:
+            if paths:
+                raise ValueError("geometry")
+            result = design_tree(path, info, version, a.get("nodeId"), a["depth"])
+        return dict(result, lastModified=modified)
     if name == "figma_get_snapshot_info":
         return dict(state="ready", **info)
     if name == "figma_download_snapshot":
