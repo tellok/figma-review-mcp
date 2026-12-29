@@ -31,7 +31,7 @@ run=(docker run --rm --platform "linux/$ARCH" --network none --read-only)
 if [[ "$COMPONENT" == mcp ]]; then
   echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
     "${run[@]}" -i -e FIGMA_API_KEY=fixture -e SNAPSHOT_SOCKET=/ipc/test.sock "$ref" |
-    jq -e '.result.tools | length==10'
+    jq -e '.result.tools | length==11 and any(.[]; .name=="get_figma_data")'
 else
   "${run[@]}" "$ref" python -c 'import service; assert service.scheduler'
   echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |

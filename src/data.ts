@@ -1,0 +1,135 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import yaml from "js-yaml";
+import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
+import { activity, rpc } from "./snapshots.js";
+import { allExtractors, collapseSvgContainers, simplifyRawFigmaObject } from "./compat/extractors/index.js";
+
+const schema = z.object({
+  fileKey: z.string().max(128).regex(/^[a-zA-Z0-9]+$/),
+  nodeId: z.string().max(160).regex(/^I?\d+[:-]\d+(?:;\d+[:-]\d+)*$/).optional(),
+  depth: z.number().int().nonnegative().optional(),
+}).strict();
+type Args = z.infer<typeof schema>;
+export const dataTool = {
+  name: "get_figma_data",
+  description: "Get Figma layout, content, visuals and components. If metadata.truncated, retry with a specific nodeId and smaller depth.",
+  inputSchema: zodToJsonSchema(schema, { target: "openApi3", $refStrategy: "none" }),
+};
+
+class ReadError extends Error {}
+const inFlight = new Map<string, Promise<unknown>>();
+function share<T>(key: string, read: () => Promise<T>): Promise<T> {
+  const pending = inFlight.get(key);
+  if (pending) return pending as Promise<T>;
+  if (inFlight.size >= 32) throw new ReadError("Too many requests");
+  const result = read().finally(() => inFlight.delete(key));
+  inFlight.set(key, result);
+  return result;
+}
+
+function format(raw: any, depth: number | undefined, truncated = false, omitted: string[] = []) {
+  const { nodes, globalVars, ...metadata } = simplifyRawFigmaObject(raw, allExtractors, {
+    maxDepth: depth, afterChildren: collapseSvgContainers,
+  });
+  const notice = { truncated: true, omittedNodeIds: omitted.slice(0, 32),
+    hint: "Read individual nodeId values with a smaller depth." };
+  const dump = (data: unknown) => process.env.OUTPUT_FORMAT === "json"
+    ? JSON.stringify(data, null, 2) : yaml.dump(data);
+  const text = dump({ metadata: truncated ? { ...metadata, ...notice } : metadata, nodes, globalVars });
+  if (Buffer.byteLength(text) <= 512 * 1024) return { text, truncated };
+  const roots = nodes.slice(0, 128).map(({ id, type, name }) => ({ id, type, name: name?.slice(0, 100) }));
+  return { truncated: true, text: dump({ metadata: { name: raw.name?.slice(0, 100), ...notice },
+    nodes: roots, globalVars: { styles: {} } }) };
+}
+
+type DesignArgs = Args & {
+  ids?: string; version?: string; geometry?: string;
+  plugin_data?: string; branch_data?: boolean;
+};
+
+function check(result: Record<string, any>) {
+  if (result.state === "missing") throw new ReadError("Node not found");
+  if (result.state === "too_large")
+    throw new ReadError("truncated: response too large, specify smaller ids or depth");
+  if (result.state !== "ready") {
+    const status = result.status ?? /^HTTPError (\d{3})$/.exec(result.error)?.[1];
+    throw new ReadError(status ? "Figma HTTP " + status : "Design cache unavailable");
+  }
+}
+
+async function read(tool: string, args: DesignArgs, token: string) {
+  if (!process.env.SNAPSHOT_SOCKET) throw new ReadError("Design cache requires SNAPSHOT_SOCKET");
+  const { fileKey, nodeId, depth, geometry, ids } = args;
+  const simple = tool === dataTool.name;
+  const paths = geometry === "paths";
+  if (depth !== undefined && (!Number.isInteger(depth) || depth < 0))
+    throw new ReadError("Invalid depth");
+  if (geometry !== undefined && !paths) throw new ReadError("Invalid geometry");
+  const head = await share(JSON.stringify(["head", token, fileKey, args.version]),
+    () => rpc("design_head", { fileKey, version: args.version }, token));
+  check(head);
+  const version = head.version;
+  if (typeof version !== "string" || !/^\d{1,40}$/.test(version) ||
+      (args.version !== undefined && args.version !== version))
+    throw new ReadError("Figma version mismatch");
+  const nodeIds = nodeId ? [nodeId] : ids?.replaceAll("-", ":").split(",").slice(0, 32) ?? [];
+  const request = { ...args, tool, version, paths, nodeIds,
+    depth: simple ? Math.min(64, depth === 0 && !nodeId ? 1 : depth ?? 64) : depth };
+  // Figma's file-level ids include ancestors and dependencies. Cache these
+  // exact projections and plugin/branch extensions separately from snapshots.
+  const variant = args.plugin_data !== undefined || args.branch_data === true ||
+    (tool === "figma_get_file" && ids !== undefined);
+  const method = variant ? "design_variant" : simple ? "design_tree" : "design_rest";
+  return share(JSON.stringify([token, request, depth]), async () => {
+    const started = Date.now();
+    let result = await rpc(method, request, token);
+    const hit = result.state === "ready" && result.cacheHit === true;
+    if (variant) {
+      await activity({fileKey, paths, nodeIds, head: args.version ? undefined : version}, token);
+    } else if (result.state === "not_found") {
+      const job = await rpc("figma_prepare_snapshot", {
+        fileKey, version, paths, observedHead: args.version ? undefined : version,
+      }, token);
+      if (["busy", "failed", "error"].includes(job.state)) check(job);
+      let delay = 100;
+      while (result.state === "not_found") {
+        if (Date.now() - started > 60000) throw new ReadError("Snapshot pending, retry later");
+        await sleep(delay);
+        delay = Math.min(1000, delay * 2);
+        result = await rpc(method, { ...request, waiting: true }, token);
+      }
+    }
+    check(result);
+    if (result.version !== version || result.paths !== paths ||
+        (!simple && result.data?.version !== version) ||
+        (nodeId && result.data?.document?.id !== nodeId))
+      throw new ReadError("Snapshot mismatch");
+    let text: string;
+    let truncated = !!result.truncated;
+    if (simple) {
+      const raw = nodeId ? { nodes: { [nodeId]: result.data } } : result.data;
+      const output = format({ ...raw, name: head.name }, depth, truncated, result.omitted);
+      text = output.text;
+      truncated = output.truncated;
+    } else {
+      if (truncated && !result.data.name) result.data.name = head.name;
+      text = JSON.stringify(result.data);
+    }
+    return { content: [{ type: "text" as const, text }],
+      _meta: { cacheHit: hit, version, paths, truncated, cacheSource: variant ? "projection" : "snapshot",
+        cacheReadMs: Date.now() - started } };
+  });
+}
+
+export async function getData(input: unknown, token: string, tool = dataTool.name) {
+  try {
+    const args: DesignArgs = tool === dataTool.name ? schema.parse(input) : input as DesignArgs;
+    if (args.nodeId) args.nodeId = args.nodeId.replaceAll("-", ":");
+    return await read(tool, args, token);
+  } catch (error) {
+    const reason = error instanceof ReadError ? error.message :
+      error instanceof z.ZodError ? "Invalid fileKey, nodeId or depth" : "Design cache read failed";
+    return { isError: true, content: [{ type: "text" as const, text: "Error fetching file: " + reason }] };
+  }
+}

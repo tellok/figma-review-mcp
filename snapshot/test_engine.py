@@ -190,6 +190,73 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(r["coverage"], coverage)
             self.assertEqual(r["modified"], 3 if "0" in scope else 2)
 
+    def test_rest_snapshot(self):
+        tree = node(0, node(1, dict(node(2, text="hidden"), visible=False)))
+        info = self.build("1", tree)
+        path = self.root / "1"
+        info.update(geometry=True, bytes=(path / "file.json").stat().st_size)
+        def read(tool="figma_get_file", **kwargs):
+            return service._rest_snapshot(path, info, "1", True, dict(tool=tool, **kwargs))["data"]
+        self.assertEqual(read(), json.loads((path / "file.json").read_bytes()))
+        page = read(depth=1)
+        self.assertEqual(page["version"], "1")
+        self.assertNotIn("children", page["document"]["children"][0])
+        batch = read("figma_get_file_nodes", ids="1,2,3", depth=1)
+        self.assertIsNone(batch["nodes"]["3"])
+        self.assertFalse(batch["nodes"]["1"]["document"]["children"][0]["visible"])
+        self.assertEqual(batch["nodes"]["2"]["document"]["characters"], "hidden")
+        with self.assertRaises(ValueError):
+            service._rest_snapshot(path, info, "1", False, dict(tool="figma_get_file"))
+
+    def test_projection_cache(self):
+        count = []
+        def fetch(key, token, endpoint, params, limit):
+            count.append((endpoint, params))
+            return dict(version=params.get("version", "1"), document={})
+        args = dict(fileKey="file", tool="figma_get_file", version="1",
+                    branch_data=True, plugin_data="shared", ids="1:2")
+        with patch.object(service, "_upstream", fetch), patch.object(service, "_variant_cache", service._BoundedLRU(16)):
+            def read(token="a", **changes):
+                return service._cache_fetch("design_variant", dict(args, **changes), token)
+            self.assertFalse(read()["cacheHit"])
+            self.assertTrue(read()["cacheHit"])
+            self.assertFalse(read("b")["cacheHit"])
+            self.assertFalse(read(version="2")["cacheHit"])
+            self.assertFalse(read(geometry="paths")["cacheHit"])
+            self.assertFalse(read(plugin_data="other")["cacheHit"])
+            self.assertEqual(count[0][1]["branch_data"], "true")
+            self.assertEqual(len(count), 5)
+            for _ in range(2):
+                service._cache_fetch("design_head", dict(fileKey="file"), "a")
+            self.assertEqual(len(count), 7)
+            with patch.object(service, "_upstream", return_value=dict(version="3", document={})):
+                self.assertEqual(read(version="4")["state"], "error")
+
+    def test_design_tree(self):
+        ns = self.root / service._ns_name(service._token_digest("test"), "file", False)
+        ns.mkdir()
+        with patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent), patch.object(service, "scheduler", None):
+            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 8000)))))
+            info.update(geometry=False, bytes=(ns / "1/file.json").stat().st_size)
+            (ns / "1/info.json").write_bytes(engine.encode(info))
+            def read(token="test", **kwargs):
+                return service.dispatch("design_tree", dict(
+                    {"fileKey": "file", "version": "1", "depth": 3}, **kwargs), token)
+            self.assertEqual(read("other")["state"], "not_found")
+            self.assertEqual(read(paths=True)["state"], "not_found")
+            self.assertEqual(read(version="2")["state"], "not_found")
+            self.assertEqual(read(nodeId="9999")["state"], "missing")
+            page = read(depth=1)
+            self.assertFalse(page["truncated"])
+            self.assertNotIn("children", page["data"]["document"]["children"][0])
+            data = read()
+            self.assertTrue(data["truncated"])
+            self.assertLess(len(engine.encode(data)), 1024 * 1024)
+            nid = data["omitted"][0]
+            self.assertEqual(read(nodeId=nid)["data"]["document"]["id"], nid)
+            with self.assertRaises(ValueError):
+                service.design_tree(ns / "1", info, "2", None, 1)
+
     def test_node_read(self):
         ns = self.root / engine.digest(
             engine.encode([engine.digest(b"test"), "file", False])
@@ -243,6 +310,9 @@ class TestSnapshot(unittest.TestCase):
         b = build("2", "much longer 交易")
         c = build("3", "x")
         for v in [b, c]:
+            info = dict(version=v.name, geometry=False, bytes=(v / "file.json").stat().st_size)
+            data = service.design_tree(v, info, v.name, "3", 0)
+            self.assertEqual(data["data"]["document"]["characters"], "unchanged")
             self.assertTrue((v / "index.db").samefile(a / "index.db"))
             with (
                 contextlib.closing(engine.connect(v)) as db,

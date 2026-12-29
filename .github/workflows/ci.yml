@@ -39,6 +39,7 @@ jobs:
       - name: Run worker & release script unit/integration tests
         run: |
           FIGSCAN=/tmp/figscan-amd64 PYTHONPATH=snapshot python3 -m unittest -v snapshot/test_engine.py
+          FIGSCAN=/tmp/figscan-amd64 PYTHONPATH=snapshot python3 -m unittest -v snapshot/test_design_stdio.py
           python3 -m unittest discover -s scripts -v
 
   perf-gate:
