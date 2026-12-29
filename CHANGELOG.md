@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.3.2
+
+### Patch Changes
+
+- b4bc4ef: Keep live Figma probes, downloads and projections unversioned. Isolate live and explicitly pinned cache entries and verify each response against the corresponding probe.
+
 ## 1.3.1
 
 ### Patch Changes
