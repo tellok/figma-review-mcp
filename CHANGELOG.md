@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.3.1
+
+### Patch Changes
+
+- 02315db: Validate version and lastModified together on design reads. Isolate snapshots, projections and overlapping reads after edits that retain the same version.
+
 ## 1.3.0
 
 ### Minor Changes
