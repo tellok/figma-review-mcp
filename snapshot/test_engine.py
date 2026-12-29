@@ -194,7 +194,7 @@ class TestSnapshot(unittest.TestCase):
         ns = self.root / service._ns_name(service._token_digest("test"), "file", False)
         ns.mkdir()
         with patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent), patch.object(service, "scheduler", None):
-            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 1500)))))
+            info = self.build("1", node(0, node(1, *(node(i) for i in range(2, 8000)))))
             info.update(geometry=False, bytes=(ns / "1/file.json").stat().st_size)
             (ns / "1/info.json").write_bytes(engine.encode(info))
             def read(token="test", **kwargs):

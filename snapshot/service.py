@@ -564,8 +564,16 @@ def design_tree(path, info, version, node_id, depth):
     remaining = 480000
     references = set()
     with contextlib.closing(connect(path)) as db, (path / "file.json").open("rb") as raw:
-        root = db.execute("SELECT * FROM nodes WHERE pos=1").fetchone()
-        shift = root["displacement"] if "displacement" in root.keys() else 0
+        columns = {c[1] for c in db.execute("PRAGMA table_info(nodes)")}
+        delta = "displacement" if "displacement" in columns else "0 AS displacement"
+        root = db.execute(f"SELECT id,start,stop,{delta} FROM nodes WHERE pos=1").fetchone()
+        # A canvas can have a very large children blob. Bound the SQLite
+        # projection before crossing into Python, including at a depth boundary.
+        query = f"""SELECT id,kind,substr(name,1,100) AS name,start,stop,
+                    prefix_end,suffix_start,{delta},NULL AS children,
+                    substr(children,1,42000) AS ids,length(children) AS nbytes
+                    FROM nodes WHERE id=?"""
+        shift = root["displacement"]
         start, stop = root["start"] + shift, root["stop"] + shift
         # The file envelope contains component and style dictionaries. Never
         # deserialize the intervening document or borrow another version's maps.
@@ -583,13 +591,13 @@ def design_tree(path, info, version, node_id, depth):
         queue = [(node_id or root["id"], trees, 0)]
         omitted = []
         for nid, siblings, level in queue:
-            row = db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+            row = db.execute(query, (nid,)).fetchone()
             if row is None:
                 if level == 0:
                     return {"state": "missing", "version": version}
                 raise ValueError("broken child")
             size = row["prefix_end"] - row["start"] + row["stop"] - row["suffix_start"]
-            if size > remaining or len(row["children"] or b"") > 512000:
+            if size > remaining:
                 truncated = True
                 omitted.append(nid)
                 siblings.append(dict(id=nid, type=row["kind"], name=(row["name"] or "")[:100]))
@@ -598,7 +606,16 @@ def design_tree(path, info, version, node_id, depth):
             obj = attributes(raw, row)
             if obj["id"] != nid:
                 raise ValueError("index mismatch")
-            children = obj.pop("children", [])
+            obj.pop("children", None)
+            children = []
+            if row["ids"] and (level < depth or level == 64):
+                ids = row["ids"]
+                if row["nbytes"] > 42000:
+                    # Indexed IDs are JSON strings with no embedded commas.
+                    comma, end = (b",", b"]") if isinstance(ids, bytes) else (",", "]")
+                    ids = ids.rsplit(comma, 1)[0] + end
+                    truncated = True
+                children = json.loads(ids)
             if obj.get("visible") is False and level:
                 continue
             siblings.append(obj)
@@ -626,7 +643,7 @@ def design_tree(path, info, version, node_id, depth):
                 entries = {k: v for k, v in entries.items() if k in references}
                 references.update(v.get("componentSetId") for v in entries.values())
             result[field] = entries
-        return dict(state="ready", version=version, paths=False, data=result,
+        return dict(state="ready", version=version, paths=False, cacheHit=True, data=result,
                     truncated=truncated, omitted=omitted[:32])
 
 
