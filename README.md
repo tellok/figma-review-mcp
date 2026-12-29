@@ -4,7 +4,7 @@ Standalone read-only MCP server using the official TypeScript MCP SDK and the [F
 
 ## Run
 
-Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. The four direct REST tools are `figma_get_comments`, `figma_get_file_versions`, `figma_get_file` and `figma_get_file_nodes`. The last two accept a pinned version. Direct reads have a 6 MiB limit.
+Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `figma_get_comments` and `figma_get_file_versions` read metadata directly. All three design tools require the matching resident worker and SNAPSHOT_SOCKET. If the socket or cache is unavailable they return an error without contacting Figma from the adapter.
 
 For all eleven tools, follow the [worker guide](snapshot/README.md). On an ARM64 Mac with Go and Docker Desktop, `sh ops/build.sh` checks the builder, builds both images and runs the worker tests. Transfer images with docker save/load. Never build on the gateway host. Keep the existing cache directory and private IPC mount. Retain the previous images, compose file, registry and tool allowlist for rollback. Use the gateway name `figma-review`. The worker reuses existing indexes, result IDs and cache namespaces.
 
@@ -12,9 +12,15 @@ For all eleven tools, follow the [worker guide](snapshot/README.md). On an ARM64
 
 Map the gateway tool directly to `get_figma_data(fileKey, nodeId?, depth?)`. It returns one MCP text item with metadata, nodes and globalVars. YAML is the default. Set OUTPUT_FORMAT=json for indented JSON. Node IDs accept URL hyphens and instance paths. Positive depth counts edges from the document or selected node. Failures set isError and start with "Error fetching file:".
 
-A shallow live file read checks access and the current version on every call. Overlapping requests share work within the same credential. The resident worker reads the matching paths=false snapshot using its delta-aware index. Cold calls enqueue snapshot preparation. Scoped misses and standalone calls use version-pinned REST. Whole-file misses wait up to 30 seconds for indexing before falling back. A failed version check never serves cached content.
+The worker checks file access and version with a shallow live read. A failed check stops the request. Concurrent calls share in-flight work within a credential. The three tools share immutable snapshots keyed by credential, file, version and geometry. Cold reads queue preparation and wait up to 60 seconds for indexing. Retry a pending request after the worker finishes. The MCP result carries cacheHit, cacheSource, cacheReadMs, version, paths and truncated in `_meta`. The timer excludes the version check.
 
-Reads are bounded to 1,200 nodes, 64 levels and 512 KiB of formatted design text. Large attributes, component dictionaries or subtrees can produce metadata.truncated. Retry with a specific nodeId from nodes or metadata.omittedNodeIds and a smaller depth. The omitted list is a sample. Oversized REST responses are retried at depth one when possible. If even the shallow read exceeds 2 MiB the tool returns a size error. Scoped component metadata is limited to indexed references.
+The simplified tool uses paths=false and limits traversal to 1,200 nodes, 64 levels and 512 KiB of formatted text. Large attributes, component dictionaries or subtrees can produce metadata.truncated. Retry with a specific nodeId from nodes or metadata.omittedNodeIds and a smaller depth. The omitted list is a sample. Scoped component metadata is limited to indexed references.
+
+## REST-compatible design tools
+
+`figma_get_file` and `figma_get_file_nodes` keep their JSON responses, including hidden nodes and null entries for unknown node IDs. They accept decimal version strings and optional geometry=paths. Small complete files use cached raw JSON. Larger files and scoped reads use the index. Truncated REST results have top-level truncated and omittedNodeIds. Read individual subtrees with ids and depth. Split batches over 32 IDs.
+
+File-level ids, plugin_data and branch_data=true require Figma-specific projections. The worker caches pinned responses in a separate 12 MiB in-memory LRU keyed by credential, file, endpoint, version and query options. A projection above 6 MiB returns an explicit size error. Reduce the depth or ID batch. A shallow version probe above 2 MiB retries with a single-node probe and fails closed if that also exceeds the limit.
 
 The extractor in src/compat is adapted from [Figma Context MCP v0.6.4](https://github.com/GLips/Figma-Context-MCP/tree/v0.6.4/src) under its included MIT license. Imports are relative, the truthiness helper is local, and the image downloader is excluded. The adapter runs no upstream server or telemetry.
 

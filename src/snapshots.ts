@@ -179,14 +179,14 @@ export function rpc(
           "X-Figma-Token": token,
           "Content-Length": Buffer.byteLength(body),
         },
-        timeout: name === "activity" ? 500 : 15000,
+        timeout: name === "activity" ? 500 : name.startsWith("design_") ? 25000 : 15000,
       },
       (res) => {
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
           total += chunk.length;
-          if (total > 1024 * 1024) {
+          if (total > (name === "design_rest" || name === "design_variant" ? 7 : 1) * 1024 * 1024) {
             res.destroy(new Error("Snapshot result too large"));
             return;
           }

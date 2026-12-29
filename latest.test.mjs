@@ -75,17 +75,20 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
         let body='';
         for await(const chunk of req) body+=chunk;
         const {name,args}=JSON.parse(body);
+        if(name==='design_head') {
+            calls.push(args);
+            return res.end(JSON.stringify(version==='403'?{state:'error',status:403}:
+                {state:'ready',name:'Demo',version}));
+        }
+        if(args.waiting) mode='ready';
         reads.push([name,args,req.headers['x-figma-token']]);
         res.end(JSON.stringify({state:mode,version:mode==='ready'?args.version:'0',
-            paths:false,data:{document},truncated:args.version==='2',omitted:['9:1']}));
+            cacheHit:true,paths:args.paths,data:{document,version:args.version},truncated:args.version==='2',omitted:['9:1']}));
     });
     t.after(()=>{globalThis.fetch=original;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
     await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
-    globalThis.fetch=async(url,options)=>{
-        calls.push([new URL(url),options.headers['X-Figma-Token']]);
-        if(version==='403') return new Response('private',{status:403});
-        return Response.json({name:'Demo',version,nodes:{[id]:{document}}});
-    };
+    let direct=0;
+    globalThis.fetch=async()=>{ direct++; throw Error("unexpected direct read"); };
     const call=(token='one')=>getData(args,token);
     assert.deepEqual(Object.keys(dataTool.inputSchema.properties),['fileKey','nodeId','depth']);
     const results=await Promise.all([call(),call(),call('two')]);
@@ -103,10 +106,24 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
     assert.equal(JSON.parse((await call()).content[0].text).metadata.truncated,true);
     assert.equal(reads.at(-1)[1].version,'2');
     mode='not_found';
-    await call();
-    assert.equal(reads.at(-1)[0],'figma_prepare_snapshot');
-    assert.equal(calls.at(-1)[0].searchParams.get('version'),'2');
-    assert.equal(calls.at(-1)[0].searchParams.get('ids'),id);
+    const cold=await call();
+    assert.equal(cold._meta.cacheHit,false);
+    assert.equal(cold._meta.truncated,true);
+    assert.equal(reads.at(-2)[0],'figma_prepare_snapshot');
+    assert.equal(reads.at(-1)[1].waiting,true);
+    assert.equal(reads.at(-1)[1].version,'2');
+    assert.equal(reads.at(-1)[1].nodeId,id);
+    assert.equal((await call())._meta.cacheHit,true);
+    const raw=await getData({fileKey:'file',version:'2',geometry:'paths',ids:'5:6'},'one','figma_get_file_nodes');
+    assert.equal(reads.at(-1)[0],'design_rest');
+    assert.equal(raw._meta.paths,true);
+    assert.equal(JSON.parse(raw.content[0].text).version,'2');
+    assert.ok((await getData({fileKey:'file',version:'1'},'one','figma_get_file')).isError);
+    await getData({fileKey:'file',branch_data:true,plugin_data:'shared'},'one','figma_get_file');
+    assert.equal(reads.at(-2)[0],'design_variant');
+    assert.equal(reads.at(-2)[1].plugin_data,'shared');
+    assert.equal(reads.at(-2)[1].branch_data,true);
+    assert.equal(reads.at(-2)[1].version,'2');
     const count=reads.length;
     version='403';
     const err=await call();
@@ -114,4 +131,8 @@ test('get_figma_data checks live access, coalesces and pins cold reads', async t
     assert.match(err.content[0].text,/^Error fetching file: .*403$/);
     assert.equal(reads.length,count);
     assert.ok((await getData({...args,paths:true},'one')).isError);
+    delete process.env.SNAPSHOT_SOCKET;
+    for(const tool of ['get_figma_data','figma_get_file','figma_get_file_nodes'])
+        assert.ok((await getData({fileKey:'file'},'one',tool)).isError);
+    assert.equal(direct,0);
 });

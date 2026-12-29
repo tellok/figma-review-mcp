@@ -23,12 +23,12 @@ const file = {
 const cursor = z.number().optional();
 const routes: Record<string, [string, string, z.AnyZodObject]> = {
   figma_get_file: [
-    "",
+    "cache",
     "Read a current or historical Figma document. Use depth or ids for large documents.",
     z.object({ ...file, branch_data: z.boolean().optional() }),
   ],
   figma_get_file_nodes: [
-    "/nodes",
+    "cache",
     "Read nodes by comma-separated IDs at an optional version.",
     z.object({ ...file, ids: z.string() }),
   ],
@@ -57,8 +57,9 @@ const catalog = [
   ...snapshotTools,
   dataTool,
 ];
-async function rest(name: string, args: unknown) {
+async function metadata(name: string, args: unknown) {
   const [suffix, , schema] = routes[name];
+  if (suffix !== "/versions" && suffix !== "/comments") throw Error("Metadata only");
   const { fileKey, ...params } = schema.strict().parse(args);
   const url = new URL("https://api.figma.com/v1/files/" + fileKey + suffix);
   for (const [k, v] of Object.entries(params))
@@ -93,8 +94,7 @@ async function rest(name: string, args: unknown) {
   const head = suffix === "/versions" && !params.before && !params.after
     ? result.versions?.[0]?.id : undefined;
   await activity({
-    fileKey, paths: params.geometry === "paths", head,
-    nodeIds: params.ids?.split(",").slice(0, 32).filter((id: string) => id.length <= 160),
+    fileKey, paths: false, head,
   }, apiKey!);
   return result;
 }
@@ -110,8 +110,10 @@ server.setRequestHandler(
   async ({ params: { name, arguments: args } }) => {
     if (!catalog.some((t) => t.name === name)) throw Error("Unknown tool");
     if (name === dataTool.name) return getData(args, apiKey);
+    if (name === "figma_get_file" || name === "figma_get_file_nodes")
+      return getData(routes[name][2].strict().parse(args), apiKey, name);
     const result = Object.hasOwn(routes, name)
-      ? await rest(name, args)
+      ? await metadata(name, args)
       : await snapshotRequest(name, args, apiKey);
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   },

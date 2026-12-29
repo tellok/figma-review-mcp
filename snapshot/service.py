@@ -14,6 +14,9 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import Future
 from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -552,9 +555,161 @@ def valid(s, pattern):
     return s
 
 
-def design_tree(path, info, version, node_id, depth):
+# Only the resident cache may contact Figma for design reads. Network I/O
+# never holds the snapshot/eviction lock or blocks unrelated metadata calls.
+_variant_cache = _BoundedLRU(64, max_bytes=12 << 20)
+_flights = {}
+_network_slots = threading.BoundedSemaphore(3)
+
+
+def _upstream(key, token, endpoint, params, limit):
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    url = "https://api.figma.com/v1/files/" + key + endpoint + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"X-Figma-Token": token, "Cache-Control": "no-cache"})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as res:
+        body = res.read(limit + 1)
+        if len(body) > limit:
+            raise OverflowError
+        return json.loads(body)
+
+
+def _cache_fetch(name, a, token):
+    key = valid(a["fileKey"], _RE_KEY)
+    probe = name == "design_head"
+    version = valid(a["version"], _RE_VER) if "version" in a else None
+    endpoint = ""
+    params = {}
+    if version:
+        params["version"] = version
+    if probe:
+        params["depth"] = 1
+    else:
+        if not version:
+            raise ValueError("pin required")
+        endpoint = "/nodes" if a["tool"] == "figma_get_file_nodes" else ""
+        for field in ("ids", "depth", "geometry", "plugin_data", "branch_data"):
+            if field in a:
+                value = a[field]
+                params[field] = str(value).lower() if isinstance(value, bool) else value
+        if not any(k in params for k in ("plugin_data", "branch_data", "ids")):
+            raise ValueError("not a variant")
+    identity = (_token_digest(token), key, name, endpoint, encode(params))
+    with lock:
+        cached = None if probe else _variant_cache.get(identity)
+        if cached is not None:
+            return dict(json.loads(cached), cacheHit=True)
+        future = _flights.get(identity)
+        if future is None:
+            if len(_flights) >= 16:
+                return {"state": "busy"}
+            _flights[identity] = future = Future()
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        return future.result(timeout=22)
+    try:
+        with _network_slots:
+            try:
+                data = _upstream(key, token, endpoint, params, (2 if probe else 6) << 20)
+            except OverflowError:
+                if not probe:
+                    raise
+                # Avoid large file-level component maps on very wide files.
+                # The nodes endpoint returns file version even for a null entry.
+                data = _upstream(key, token, "/nodes", dict(params, ids="0:1"), 2 << 20)
+        observed = valid(data.get("version"), _RE_VER)
+        if version and observed != version:
+            raise ValueError("version mismatch")
+        result = dict(state="ready", version=observed, cacheHit=False,
+                      paths=params.get("geometry") == "paths")
+        if probe:
+            result["name"] = data.get("name")
+        else:
+            if ("nodes" if endpoint else "document") not in data:
+                raise ValueError("unexpected response")
+            result["data"] = data
+            packed = encode(result)
+            if len(packed) > 6 << 20:
+                raise OverflowError
+            with lock:
+                _variant_cache.put(identity, packed, len(packed))
+    except urllib.error.HTTPError as exc:
+        result = dict(state="error", status=exc.code)
+        if exc.code == 429 and scheduler:
+            scheduler.backoff(token, exc.headers.get("Retry-After"))
+    except OverflowError:
+        result = dict(state="too_large", truncated=True)
+    except Exception:
+        result = dict(state="error")
+    finally:
+        with lock:
+            _flights.pop(identity, None)
+    future.set_result(result)
+    return result
+
+
+def _rest_snapshot(path, info, version, paths, a):
+    if info.get("version") != version or info.get("geometry") is not paths:
+        raise ValueError("snapshot mismatch")
+    nodes = a["tool"] == "figma_get_file_nodes"
+    depth = a.get("depth")
+    if not nodes and depth is None and info["bytes"] <= 6 << 20:
+        with (path / "file.json").open("rb") as f:
+            payload = f.read(info["bytes"])
+        try:
+            data = json.loads(payload)
+        except RecursionError:
+            # Extremely deep small files still need indexed depth limiting.
+            return _rest_snapshot(path, info, version, paths, dict(a, depth=64))
+        if data.get("version") != version:
+            raise ValueError("version")
+        return dict(state="ready", cacheHit=True, data=data, version=version, paths=paths)
+
+    ids = list(dict.fromkeys(a["ids"].replace("-", ":").split(","))) if nodes else [None]
+    data = {"version": version}
+    if nodes:
+        data["nodes"] = {}
+    omitted = []
+    truncated = False
+    budget = (6 << 20) - 400000
+    for index, nid in enumerate(ids):
+        if index >= 32 or budget <= 0:
+            truncated = True
+            omitted.extend(ids[index:index + 32])
+            break
+        item = design_tree(path, info, version, nid, min(depth or 64, 64), paths, rest=True)
+        truncated |= item.get("truncated", False)
+        omitted.extend(item.get("omitted", []))
+        meta = item["meta"]
+        if nodes:
+            if not index:
+                data.update({k: v for k, v in meta.items() if k not in
+                             ("document", "components", "componentSets", "styles")})
+            value = item.get("data")
+            budget -= len(encode(value)) + len(nid) + 4
+            if budget < 0:
+                omitted.append(nid)
+                truncated = True
+                continue
+            data["nodes"][nid] = value
+        else:
+            data.update(meta)
+            data.update(item["data"])
+    data["version"] = version
+    if truncated:
+        data.update(truncated=True, omittedNodeIds=omitted[:32],
+                    hint="Use figma_get_file_nodes with smaller ids batches and depth.")
+    return dict(state="ready", cacheHit=True, data=data, version=version,
+                paths=paths, truncated=truncated)
+
+
+def design_tree(path, info, version, node_id, depth, paths=False, rest=False):
     """Read only indexed attributes, using the same displacement view as comparisons."""
-    if info.get("version") != version or info.get("geometry") is not False:
+    if info.get("version") != version or info.get("geometry") is not paths:
         raise ValueError("snapshot mismatch")
     if node_id is not None:
         valid(node_id, _RE_NID)
@@ -594,7 +749,7 @@ def design_tree(path, info, version, node_id, depth):
             row = db.execute(query, (nid,)).fetchone()
             if row is None:
                 if level == 0:
-                    return {"state": "missing", "version": version}
+                    return {"state": "missing", "version": version, "meta": meta if rest else {}}
                 raise ValueError("broken child")
             size = row["prefix_end"] - row["start"] + row["stop"] - row["suffix_start"]
             if size > remaining:
@@ -616,7 +771,9 @@ def design_tree(path, info, version, node_id, depth):
                     ids = ids.rsplit(comma, 1)[0] + end
                     truncated = True
                 children = json.loads(ids)
-            if obj.get("visible") is False and level:
+            if rest and row["ids"] and level < depth:
+                obj["children"] = []
+            if not rest and obj.get("visible") is False and level:
                 continue
             siblings.append(obj)
             if obj.get("componentId"):
@@ -643,7 +800,8 @@ def design_tree(path, info, version, node_id, depth):
                 entries = {k: v for k, v in entries.items() if k in references}
                 references.update(v.get("componentSetId") for v in entries.values())
             result[field] = entries
-        return dict(state="ready", version=version, paths=False, cacheHit=True, data=result,
+        return dict(state="ready", version=version, paths=paths, cacheHit=True, data=result,
+                    meta=meta if rest else {},
                     truncated=truncated, omitted=omitted[:32])
 
 
@@ -840,11 +998,17 @@ def dispatch(name, a, token, warm=False):
     path = Path(root_s) / version
     st_dir = _stat_or_none(path)
     if st_dir is None or not path.is_dir():
+        if name in ("design_tree", "design_rest") and a.get("waiting"):
+            job = jobs.get(_job_hash(ns, key, (version,), paths, ()))
+            if job and job["state"] == "failed":
+                return job
         return {"state": "not_found", "complete": False}
     if scheduler:
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
     _touch_throttled(path, st_dir, now)
     info = _read_version_info_cached(path)
+    if name == "design_rest":
+        return _rest_snapshot(path, info, version, paths, a)
     if name == "design_tree":
         if paths:
             raise ValueError("geometry")
@@ -1070,8 +1234,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             token = self.headers["X-Figma-Token"]
             if not token:
                 raise ValueError("missing token")
-            with lock:
-                answer, data = _dispatch_encoded(req["name"], req["args"], token)
+            if req["name"] in ("design_head", "design_variant"):
+                answer = _cache_fetch(req["name"], req["args"], token)
+                data = encode(answer)
+            else:
+                with lock:
+                    answer, data = _dispatch_encoded(req["name"], req["args"], token)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             if not body_read:
                 self.close_connection = True
