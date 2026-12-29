@@ -1586,9 +1586,19 @@ def build_index(tmp, version):
     return res
 
 
-def snapshot(root, key, version, token, paths, progress):
+class RevisionMismatch(ValueError):
+    """The pinned Figma version changed between probe and download."""
+
+
+def snapshot(root, key, version, token, paths, progress, expected_modified=None):
     dest = root / version
     if dest.exists():
+        if expected_modified is not None:
+            info = read_version_info(dest)
+            if (info.get("version"), info.get("lastModified"), info.get("geometry")) != (
+                version, expected_modified, paths
+            ):
+                raise RevisionMismatch
         os.utime(dest, None)
         return dest
     if shutil.disk_usage(root).free < RESERVE:
@@ -1604,6 +1614,12 @@ def snapshot(root, key, version, token, paths, progress):
         progress("indexing", version)
         indexing = time.monotonic()
         info = build_index(tmp, version)
+        # The scanner reads the actual file envelope. Reject a racing save
+        # before the atomic rename, so no reader can ever see the wrong index.
+        if expected_modified is not None and (
+            info.get("version") != version or info.get("lastModified") != expected_modified
+        ):
+            raise RevisionMismatch
         info.update(
             downloadMs=round((indexing - started) * 1000),
             indexMs=round((time.monotonic() - indexing) * 1000),
