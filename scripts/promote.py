@@ -1,4 +1,4 @@
-"""Advance the paired stable channel after verified publication, including recovery."""
+"""Advance the stable channel after verified publication, including recovery."""
 
 import json
 import os
@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 REPO = "tellok/figma-review-mcp"
-IMAGES = tuple(f"ghcr.io/tellok/figma-review-{c}" for c in ("mcp", "worker"))
+IMAGE = "ghcr.io/tellok/figma-review-mcp"
 
 
 def stable(tag):
@@ -86,30 +86,23 @@ def promote(record, tag, source):
         record["source"] == source and "v" + record["version"] == tag,
         "Unexpected delivery manifest",
     )
-    images = {x["reference"]: x["digest"] for x in record["images"]}
     require(
-        len(record["images"]) == 2 and set(images) == {f"{i}:{tag}" for i in IMAGES},
-        "Expected both versioned images",
+        len(record["images"]) == 1 and record["images"][0]["reference"] == f"{IMAGE}:{tag}",
+        "Expected one combined image",
     )
     release_id = eligible(tag, source)
     if release_id is None:
         return
-    pair = {image: images[f"{image}:{tag}"] for image in IMAGES}
-    # Preflight both destinations before the first mutable write.
-    pending = [
-        image for image, value in pair.items() if needs_update(image, tag, value)
-    ]
-    for image in pending:
+    value = record["images"][0]["digest"]
+    if needs_update(IMAGE, tag, value):
         require(eligible(tag, source) == release_id, "Newer release appeared")
-        value = pair[image]
-        if needs_update(image, tag, value):
-            run("oras", "tag", f"{image}@{value}", "latest")
-    for image, value in pair.items():
-        require(
-            digest(image + ":latest") == digest(f"{image}:{tag}") == value,
-            "Registry alias verification failed",
-        )
-        print(f"{image}:latest = {tag} @ {value}")
+        if needs_update(IMAGE, tag, value):
+            run("oras", "tag", f"{IMAGE}@{value}", "latest")
+    require(
+        digest(IMAGE + ":latest") == digest(f"{IMAGE}:{tag}") == value,
+        "Registry alias verification failed",
+    )
+    print(f"{IMAGE}:latest = {tag} @ {value}")
     require(eligible(tag, source) == release_id, "Newer release appeared")
     current = subprocess.run(
         ["gh", "api", f"repos/{REPO}/releases/latest"], capture_output=True, text=True
@@ -119,7 +112,7 @@ def promote(record, tag, source):
     if current.returncode or json.loads(current.stdout)["id"] != release_id:
         api(f"releases/{release_id}", "--method", "PATCH", "-f", "make_latest=true")
     require(api("releases/latest")["id"] == release_id, "GitHub Latest mismatch")
-    print(f"GitHub Latest = {tag}, updated {len(pending)} image aliases")
+    print(f"GitHub Latest = {tag}")
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ def deliver(component):
 
 if __name__ == "__main__":
     require(SOURCE == git("rev-parse", "HEAD"), "Wrong checkout")
-    images = [deliver(c) for c in ("mcp", "worker")]
+    images = [deliver("mcp")]
     path = TEMP / f"figma-review_{VERSION}_images.json"
     path.write_text(
         json.dumps({"source": SOURCE, "version": VERSION, "images": images}, indent=2)

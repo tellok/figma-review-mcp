@@ -37,7 +37,7 @@ def main():
     import shlex
 
     cmd = shlex.join(
-        ["docker", "exec", "-i", "figma-snapshot-worker", "python", "-c", READER]
+        ["docker", "exec", "-i", "figma-review-mcp", "python", "-c", READER]
     )
     ticket = getpass.getpass("Private export ticket: ")
     with tempfile.NamedTemporaryFile(dir=args.output.parent) as f:

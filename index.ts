@@ -123,16 +123,25 @@ function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
   return server;
 }
 
-const mode = process.env.MCP_TRANSPORT ?? "stdio";
-if (mode === "http") {
-  process.env.SNAPSHOT_SOCKET ||= "/ipc/snapshot.sock";
-  const { listenHttp } = await import("./src/http.js");
-  listenHttp(createMcpServer);
-} else if (mode === "stdio") {
+async function start() {
+  const mode = process.env.MCP_TRANSPORT ?? "stdio";
+  if (mode === "http") {
+    process.env.SNAPSHOT_SOCKET ||= "/ipc/snapshot.sock";
+    const { listenHttp } = await import("./src/http.js");
+    return listenHttp(createMcpServer);
+  }
+  if (mode !== "stdio") throw Error("MCP_TRANSPORT must be http or stdio");
   const apiKey = process.env.FIGMA_API_KEY;
   if (!apiKey) throw Error("Set FIGMA_API_KEY");
   const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
   await createMcpServer("stdio", apiKey).connect(new StdioServerTransport());
+  return undefined;
+}
+
+if (process.argv.includes("--with-worker")) {
+  process.env.SNAPSHOT_SOCKET = "/ipc/snapshot.sock";
+  const { supervise } = await import("./src/worker.js");
+  await supervise(start);
 } else {
-  throw Error("MCP_TRANSPORT must be http or stdio");
+  await start();
 }

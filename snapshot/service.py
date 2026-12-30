@@ -2,6 +2,8 @@
 
 import base64
 import contextlib
+import fcntl
+import signal
 import http.client
 import http.server
 import json
@@ -27,6 +29,7 @@ import quick
 from aggregate import report
 from engine import (
     RESERVE,
+    _figscan,
     RevisionMismatch,
     _auto_migrate_enabled,
     _db_has_main_spans,
@@ -475,10 +478,10 @@ def _failure(exc):
     return result
 
 
-def worker():
+def worker(stopping=None):
     next_cleanup = 0
     next_migrate = 0
-    while True:
+    while stopping is None or not stopping.is_set():
         now_m = time.monotonic()
         if now_m >= next_cleanup:
             with lock, contextlib.suppress(OSError):
@@ -489,8 +492,14 @@ def worker():
             with contextlib.suppress(OSError):
                 moved = migrate_legacy_cache()
             next_migrate = time.monotonic() + (10 if moved else 300)
+        if stopping is not None and pending.empty():
+            _figscan.close()
         try:
-            job, root, params, token, warm = pending.get(timeout=10 if next_migrate <= time.monotonic() + 10 else 300)
+            timeout = 10 if next_migrate <= time.monotonic() + 10 else 300
+            job, root, params, token, warm = pending.get(timeout=0.5 if stopping is not None else timeout)
+            if stopping is not None and stopping.is_set():
+                pending.task_done()
+                return
         except queue.Empty:
             continue
 
@@ -1432,12 +1441,42 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
-if __name__ == "__main__":
+def serve():
     os.umask(0o077)
+    stopping = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stopping.set())
+    # The lock survives stale socket files, and is released on abrupt exit.
+    cache_fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(cache_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not os.access(ROOT, os.W_OK) or not os.access("/app/figscan", os.X_OK):
+        raise RuntimeError("Snapshot cache or scanner unavailable")
     SOCKET.unlink(missing_ok=True)
-    threading.Thread(target=worker, daemon=True).start()
-    if scheduler:
-        threading.Thread(
-            target=scheduler.run, args=(warm_submit, active_pages), daemon=True
-        ).start()
-    Server(str(SOCKET), Handler).serve_forever()
+    writer = threading.Thread(target=worker, args=(stopping,), daemon=True)
+    try:
+        with Server(str(SOCKET), Handler) as server:
+            server.timeout = 0.25
+            writer.start()
+            if scheduler:
+                threading.Thread(
+                    target=scheduler.run, args=(warm_submit, active_pages), daemon=True
+                ).start()
+            if "FIGMA_READY_FD" in os.environ:
+                fd = int(os.environ.pop("FIGMA_READY_FD"))
+                os.write(fd, b"1")
+                os.close(fd)
+            while not stopping.is_set():
+                if not writer.is_alive():
+                    raise RuntimeError("Snapshot writer exited")
+                server.handle_request()
+    finally:
+        stopping.set()
+        SOCKET.unlink(missing_ok=True)
+        if writer.is_alive():
+            writer.join()
+        _figscan.close()
+        os.close(cache_fd)
+
+
+if __name__ == "__main__":
+    serve()

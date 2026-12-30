@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Offline acceptance of the exact combined image. Synthetic credentials only.
+set -euo pipefail
+image=${1:?image required}
+arch=${2:-amd64}
+tmp=$(mktemp -d)
+cid=
+cleanup() {
+  if [[ -n "$cid" ]]; then
+    docker logs "$cid" >&2 || true
+    docker rm -fv "$cid" >/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+mkdir "$tmp/keys"
+printf 'fixture\n' > "$tmp/keys/api-key"
+printf 'test-only\n' > "$tmp/keys/token"
+chmod 755 "$tmp/keys"
+chmod 444 "$tmp/keys/"*
+run=(docker run --platform "linux/$arch" --network none --read-only --cap-drop ALL
+     --security-opt no-new-privileges --pids-limit 48
+     --tmpfs /ipc:rw,nosuid,nodev,noexec,mode=0700,uid=1000,gid=1000
+     --tmpfs /tmp:rw,nosuid,nodev,noexec)
+"${run[@]}" --rm "$image" python -c 'import service; assert service.scheduler'
+echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |
+  "${run[@]}" --rm -i "$image" /app/figscan | tail -1 | jq -e '.version=="1"'
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
+  "${run[@]}" --rm -i --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -e FIGMA_API_KEY=fixture "$image" |
+  jq -se 'length==1 and (.[0].result.tools | length==11 and any(.[]; .name=="get_figma_data"))'
+
+cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" -e MCP_TRANSPORT=http "$image")
+probe() {
+  docker exec -i "$cid" python - "$1" <<'PY'
+import http.client, json, os, signal, stat, sys, time
+from pathlib import Path
+import engine, service
+
+for _ in range(150):
+    conn = http.client.HTTPConnection("127.0.0.1", 18283, timeout=4)
+    try:
+        conn.request("GET", "/live")
+        assert conn.getresponse().status == 200
+        break
+    except ConnectionRefusedError:
+        time.sleep(.2)
+else:
+    raise RuntimeError("HTTP startup timeout")
+assert os.getuid() != 0
+assert service.SOCKET.is_socket() and not stat.S_IMODE(service.SOCKET.stat().st_mode) & 0o077
+
+def rpc(path, method, params):
+    conn = http.client.HTTPConnection("127.0.0.1", 18283, timeout=15)
+    conn.request("POST", path, json.dumps(dict(jsonrpc="2.0", method=method, params=params, id=1)),
+                 {"Authorization":"Bearer test-only", "Content-Type":"application/json",
+                  "Accept":"application/json, text/event-stream"})
+    response = conn.getresponse()
+    assert response.status == 200
+    return json.load(response)["result"]
+
+assert len(rpc("/mcp", "tools/list", {})["tools"]) == 10
+assert [t["name"] for t in rpc("/compat", "tools/list", {})["tools"]] == ["get_figma_data"]
+root = service.ROOT / service._ns_name(service._token_digest("fixture"), "demo", False)
+if sys.argv[1] == "first":
+    root.mkdir()
+    for version in ("1", "2"):
+        path = root / version
+        path.mkdir()
+        raw = engine.encode(dict(version=version, document=dict(id="0:0", name="D", type="DOCUMENT",
+            children=[dict(id="1:1", type="TEXT", name="T", characters=version)])))
+        (path/"file.json").write_bytes(raw)
+        info = engine.build_index(path,version)
+        (path/"info.json").write_bytes(engine.encode(info))
+    assert (root/"2"/"delta.db").exists()
+    engine._figscan.close()
+
+args = dict(fileKey="demo", fromVersion="1", toVersion="2",view="compact")
+name = "figma_compare_versions" if sys.argv[1] == "first" else "figma_compare_result"
+for _ in range(100):
+    result = rpc("/mcp", "tools/call", dict(name=name, arguments=args))
+    item = json.loads(result["content"][0]["text"])
+    if item["state"] == "ready":
+        assert item["total"] == 1 and item["changes"][0]["id"] == "1:1"
+        break
+    assert item["state"] in ("queued","comparing")
+    time.sleep(.1)
+else:
+    raise RuntimeError("worker unavailable")
+if sys.argv[1] == "restart":
+    workers = [p for p in Path("/proc").glob("[0-9]*/cmdline")
+               if b"/app/service.py" in p.read_bytes().split(b"\0")]
+    assert len(workers) == 1
+    print(workers[0].parent.name)
+PY
+}
+probe first
+docker stop -t 35 "$cid" >/dev/null
+test "$(docker wait "$cid")" = 0
+docker start "$cid" >/dev/null
+pid=$(probe restart)
+[[ $pid =~ ^[0-9]+$ ]]
+# PID 1 can terminate the exec session immediately after the signal.
+docker exec "$cid" sh -c 'kill -9 "$1"' sh "$pid" || test "$(docker inspect -f '{{.State.Running}}' "$cid")" = false
+for i in {1..30}; do
+  [[ $(docker inspect -f '{{.State.Running}}' "$cid") == false ]] && break
+  sleep 1
+done
+test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 1
+docker logs "$cid" 2>&1 | grep 'Snapshot worker exited unexpectedly.*SIGKILL'
+if [[ $arch == amd64 ]]; then
+  cp snapshot/test_engine.py "$tmp/test_engine.py"
+  chmod 444 "$tmp/test_engine.py"
+  "${run[@]}" --rm --init --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -v "$tmp/test_engine.py:/app/test_engine.py:ro" "$image" \
+    python -m unittest -v test_engine 2>&1 | tee "$tmp/tests.log"
+  grep -Eq '^Ran [1-9][0-9]* tests' "$tmp/tests.log"
+  grep -Fx OK "$tmp/tests.log"
+fi
