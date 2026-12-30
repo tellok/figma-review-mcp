@@ -101,7 +101,7 @@ function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
     .filter(t => endpoint === "/compat" ? t.name === dataTool.name : t.name !== dataTool.name)
     .map(t => ({ ...t, annotations: { readOnlyHint: true } }));
   const server = new Server(
-    { name: "figma-review", version: "1.4.0" },
+    { name: "figma-review", version: "1.5.0" },
     { capabilities: { tools: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

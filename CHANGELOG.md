@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.5.0
+
+### Minor Changes
+
+- 9625b10: Package the MCP server, supervised snapshot worker and on-demand Go scanner in one image. Switch deployments to one container with a private Unix socket and a persistent cache. Retire the separate worker image.
+
 ## 1.4.0
 
 ### Minor Changes

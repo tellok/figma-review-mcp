@@ -1,16 +1,13 @@
 {
-  "base": "f77b7dde6e06cde853548f3fbaa5d8f7299f2ab2",
+  "base": "4494754be24c856fe6efd8d4e25479c8b93bd1b5",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.3.3",
-  "version": "1.4.0",
+  "old": "1.4.0",
+  "version": "1.5.0",
   "changesets": [
-    "native-streamable-http",
-    "noexec-scanner-test",
-    "quick-diff-views"
+    "combined-container"
   ],
   "bump": "minor",
   "images": [
-    "ghcr.io/tellok/figma-review-mcp",
-    "ghcr.io/tellok/figma-review-worker"
+    "ghcr.io/tellok/figma-review-mcp"
   ]
 }
