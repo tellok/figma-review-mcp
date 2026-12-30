@@ -1,3 +1,4 @@
+import { capabilities, guide, hint, readGuide, registerSkills } from "./src/skills.js";
 import { dataTool, getData } from "./src/data.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Endpoint } from "./src/http.js";
@@ -54,6 +55,7 @@ const catalog = [
   })),
   ...snapshotTools,
   dataTool,
+  guide,
 ];
 async function metadata(name: string, args: unknown, apiKey: string) {
   const [suffix, , schema] = routes[name];
@@ -99,11 +101,12 @@ async function metadata(name: string, args: unknown, apiKey: string) {
 function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
   const tools = endpoint === "stdio" ? catalog : catalog
     .filter(t => endpoint === "/compat" ? t.name === dataTool.name : t.name !== dataTool.name)
-    .map(t => ({ ...t, annotations: { readOnlyHint: true } }));
+    .map(t => ({ ...t, annotations: t.name === guide.name ? guide.annotations : { readOnlyHint: true } }));
   const server = new Server(
     { name: "figma-review", version: "1.5.0" },
-    { capabilities: { tools: {} } },
+    endpoint === "/compat" ? { capabilities: { tools: {} } } : { capabilities, instructions: hint },
   );
+  if (endpoint !== "/compat") registerSkills(server);
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools,
   }));
@@ -111,6 +114,7 @@ function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
     CallToolRequestSchema,
     async ({ params: { name, arguments: args } }) => {
       if (!tools.some((t) => t.name === name)) throw Error("Unknown tool");
+      if (name === guide.name) return readGuide(args);
       if (name === dataTool.name) return getData(args, apiKey);
       if (name === "figma_get_file" || name === "figma_get_file_nodes")
         return getData(routes[name][2].strict().parse(args), apiKey, name);

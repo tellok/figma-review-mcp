@@ -14,13 +14,30 @@ Set `MCP_TRANSPORT=http` to listen only on `127.0.0.1:18283`. Mount the bearer t
 
 | Path | Access | Result |
 | --- | --- | --- |
-| POST /mcp | Bearer | Ten review tools, including the quick comparison views |
+| POST /mcp | Bearer | Eleven tools including figma_get_skill_guide, plus native Skills and resources |
 | POST /compat | Bearer | Only get_figma_data |
 | GET /live | No bearer required | Process liveness only, no upstream request or credential check |
 
 Use the exact Host header `127.0.0.1:18283` and omit Origin on every route. Both MCP routes require `Authorization: Bearer <token>`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Requests are stateless, with JSON responses and a 64 KiB request limit. Standalone GET event streams and session deletion return 405. Both tools/list and tools/call enforce the path's catalog. Do not expose the listener on a public interface. A container client must share the adapter's loopback network namespace. The HTTP process never launches a stdio child.
 
 Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. That mode uses FIGMA_API_KEY, exposes snapshot tools when SNAPSHOT_SOCKET is set and opens no HTTP port.
+
+## Bundled Figma Skill
+
+The combined image includes [ok-figma-ui-fidelity-delivery](.agents/skills/ok-figma-ui-fidelity-delivery/SKILL.md), two visual and version review references, a Python ledger, and the [review workflow](.agents/skills/figma-diff-review/SKILL.md) with its SQLite checklist. No external skill directory or additional container is required.
+
+On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/ok-figma-ui-fidelity-delivery/SKILL.md`. The server returns text and never executes a client script.
+
+For tools-only clients, allow `figma_get_skill_guide` through the gateway and call it with `{}` for SKILL.md. The optional `skill` is `ok-figma-ui-fidelity-delivery`. Set `file` to one of the following relative names to read the same content.
+
+- `SKILL.md`
+- `references/version-diff.md`
+- `references/visual-diff-checklist.md`
+- `scripts/diff_ledger.py`
+- `figma-diff-review/SKILL.md`
+- `figma-diff-review/checklist.py`
+
+Use the ledger or SQLite checklist locally in a private directory. The workflow can be read remotely without installing a local Skill. Clients that rely on local auto-discovery still need a local installation. The compatibility route exposes only get_figma_data.
 
 ## get_figma_data
 
