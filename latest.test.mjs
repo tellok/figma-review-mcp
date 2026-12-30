@@ -51,7 +51,7 @@ test('version diff contract has bounded pages and an export mode', async () => {
     assert.deepEqual(names.sort(),['figma_compare_result','figma_compare_versions','figma_download_snapshot','figma_get_snapshot_info','figma_prepare_snapshot','figma_read_nodes']);
     for (const {name,inputSchema} of snapshotTools.filter(t=>t.name.startsWith('figma_compare_'))) {
         assert.equal(inputSchema.properties.limit.maximum,50,name);
-        assert.deepEqual(inputSchema.properties.view.enum,['page','summary','export']);
+        assert.deepEqual(inputSchema.properties.view.enum,['page','summary','export','overview','compact','detail']);
     }
 });
 

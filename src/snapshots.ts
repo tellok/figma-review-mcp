@@ -31,8 +31,10 @@ const pair = {
     .optional()
     .describe("Optional subtree roots. Omit for the entire document."),
   offset,
-  limit: z.number().int().min(1).max(50).optional().describe("Page only: default 10, maximum 50, approximately 48 KB. Follow nextOffset."),
-  view: z.enum(["page", "summary", "export"]).optional().describe("Default page. summary covers every change. export issues a private gzip JSONL ticket for all rows."),
+  groupBy: z.enum(["frame", "page"]).optional().describe("Overview only. Nearest frame (default) or page."),
+  changeIds: nodeIds.optional().describe("Required for detail only. 1-32 exact changed node IDs from compact, independent of subtree scope."),
+  limit: z.number().int().min(1).max(50).optional().describe("Paginated views: default 10, maximum 50, approximately 48 KB. Follow nextOffset."),
+  view: z.enum(["page", "summary", "export", "overview", "compact", "detail"]).optional().describe("Default page. overview lists all groups with counts. compact lists IDs, names, fields and categories. detail looks up changeIds. summary covers every change. export issues a private gzip JSONL ticket for all rows."),
 };
 const definitions: Record<string, [string, z.AnyZodObject]> = {
   figma_prepare_snapshot: [
@@ -85,6 +87,10 @@ export async function snapshotRequest(
   token: string,
 ): Promise<unknown> {
   const parsed = strictSchemas[name].parse(args);
+  if ((parsed.view === "detail") !== (parsed.changeIds !== undefined))
+    throw new Error("changeIds is required only for detail");
+  if (parsed.groupBy !== undefined && parsed.view !== "overview")
+    throw new Error("groupBy requires overview");
   if (parsed.toVersion !== "latest") return rpc(name, parsed, token);
   // A changing target cannot safely address page N of a previous comparison.
   if (parsed.offset)
