@@ -8,3 +8,4 @@ scanner/*
 scanner/*_test.go
 !prewarm.py
 !aggregate.py
+!quick.py

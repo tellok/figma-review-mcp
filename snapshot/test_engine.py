@@ -726,6 +726,175 @@ os.kill(os.getpid(), signal.SIGKILL)
 
 
 class ReportTests(unittest.TestCase):
+    def test_quick_comparison_views(self):
+        import queue
+
+        class Jobs(queue.Queue):
+            def get(self, timeout):
+                if self.empty():
+                    raise StopIteration
+                return super().get(timeout=timeout)
+
+        def download(path, key, version, token, paths):
+            pages = []
+            for i in range(1, 74):
+                label = dict(node(200+i, text=version), type="TEXT",
+                             x=int(version), fills=[version * 5000])
+                frame = node(100+i, label)
+                if i == 1:
+                    frame["children"] += (dict(node(400+int(version)), type="TEXT"),)
+                pages.append(dict(node(i, frame), type="CANVAS"))
+            raw = engine.encode(dict(version=version, document=node(0, *pages)))
+            path.write_bytes(raw)
+            return engine.digest(raw)
+
+        def drain():
+            with self.assertRaises(StopIteration):
+                service.worker()
+            self.assertEqual(service.jobs, {})
+
+        def call(view, start=False, token="t", **options):
+            name = "figma_compare_versions" if start else "figma_compare_result"
+            args = dict(fileKey="demo", fromVersion="1", toVersion="2", view=view, **options)
+            result, body = service._dispatch_encoded(name, args, token)
+            self.assertLessEqual(len(body), 48000)
+            return result
+
+        def pages(view, **options):
+            rows = []
+            while True:
+                result = call(view, offset=len(rows), limit=13, **options)
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["totalChanges"], 76)
+                self.assertEqual(result["scope"], [])
+                self.assertEqual(result["coverage"], [221, 221])
+                rows.extend(result["groups" if view == "overview" else "changes"])
+                if result["nextOffset"] is None:
+                    self.assertEqual(result["total"], len(rows))
+                    return rows
+                self.assertGreater(result["returned"], 0)
+                self.assertEqual(result["nextOffset"], len(rows))
+
+        with (tempfile.TemporaryDirectory() as d,
+              patch.object(service, "ROOT", Path(d)),
+              patch.object(service, "scheduler", None),
+              patch.object(service, "jobs", {}),
+              patch.object(service, "pending", Jobs(8)),
+              patch.object(engine, "download", side_effect=download) as fetch):
+            self.assertEqual(call("compact", start=True)["state"], "queued")
+            drain()
+            light = pages("compact")
+            self.assertEqual(len({r["id"] for r in light}), 76)
+            row = next(r for r in light if r["id"] == "201")
+            self.assertEqual(set(row), {"id", "name", "change", "categories", "fields"})
+            self.assertEqual(row["fields"], ["characters", "fills", "x"])
+            self.assertEqual(set(row["categories"]), {"位置", "文案", "样式"})
+            self.assertEqual(call("overview")["state"], "queued")
+            self.assertEqual(call("detail", changeIds=["201"])["state"], "queued")
+            self.assertEqual(service.pending.qsize(), 1)
+            drain()
+            for group, first in [("frame", "101"), ("page", "1")]:
+                groups = pages("overview", groupBy=group)
+                self.assertEqual(len(groups), 73)
+                self.assertEqual(groups[0], dict(id=first, name=first, count=4))
+                self.assertEqual(sum(r["count"] for r in groups), 76)
+                self.assertEqual(groups, sorted(groups, key=lambda r: (-r["count"], r["id"])))
+                self.assertEqual(call("overview", start=True, groupBy=group)["groups"], groups[:10])
+            self.assertEqual(pages("overview", groupBy="module"), pages("overview"))
+            grouped = pages("compact", groupBy="module")
+            self.assertEqual([r["groupId"] for r in grouped if r["id"] == "201"], ["101"])
+            ids = ["402", "201", "401", "201", "999"]
+            details = pages("detail", changeIds=ids)
+            self.assertEqual([r["id"] for r in details], ids[:3])
+            self.assertIsNone(details[0]["before"])
+            self.assertIsNone(details[2]["after"])
+            self.assertEqual(details[1]["fields"]["characters"], ["1", "2"])
+            self.assertEqual(call("detail", changeIds=ids)["missingChangeIds"], ["999"])
+            self.assertEqual(call("compact", offset=76)["changes"], [])
+            self.assertEqual(call("overview", token="other")["state"], "not_found")
+            self.assertEqual(call("detail", changeIds=ids, paths=True)["state"], "not_found")
+            self.assertEqual(call("page")["total"], 76)
+            for view, extra in [("detail", {}), ("detail", {"changeIds": []}),
+                                ("page", {"changeIds": ["201"]}), ("summary", {"groupBy": "page"})]:
+                with self.assertRaises(ValueError):
+                    call(view, **extra)
+            scoped = dict(nodeIds=["102"], changeIds=["201", "202"])
+            self.assertEqual(call("detail", start=True, **scoped)["state"], "queued")
+            drain()
+            self.assertEqual(call("detail", **scoped)["state"], "queued")
+            drain()
+            detail = call("detail", **scoped)
+            self.assertEqual(detail["scope"], ["102"])
+            self.assertEqual(detail["coverage"], [2, 2])
+            self.assertEqual(detail["total"], 1)
+            self.assertEqual(detail["missingChangeIds"], ["201"])
+            self.assertEqual(detail["changes"][0]["id"], "202")
+            self.assertEqual(fetch.call_count, 2)
+            for group in service.cache_groups():
+                if any(p.suffix == ".quick2" for p in group):
+                    self.assertIn(".db", {p.suffix for p in group})
+                    service.remove_group(group)
+            self.assertFalse(list(Path(d).glob("*/*.quick2")))
+
+    def test_quick_rename_and_unchanged_trigger(self):
+        import quick
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dirs = []
+            for version in ("1", "2"):
+                folder = root / version
+                folder.mkdir()
+                dirs.append(folder)
+                entry = dict(node(4), type="INSTANCE", name="Help icon")
+                dialog = dict(node(5), name="Dialog" if version == "1" else "Dialog - Help")
+                section = dict(node(2, node(3, entry, dialog)), type="SECTION")
+                doc = node(0, dict(node(1, section), type="CANVAS"))
+                (folder / "file.json").write_bytes(engine.encode(dict(version=version, document=doc)))
+                engine.build_index(folder, version)
+            source, index = root / "pair.db", root / "pair.quick2"
+            meta = engine.compare(*dirs, source)
+            meta.update(jobId="pair", snapshots=[{"version": v} for v in ("1", "2")])
+            quick.build(dirs, source, index, 1)
+
+            def read(**args):
+                return quick.read(source, index, meta, args, 1)
+
+            result = read(view="compact", groupBy="module")
+            self.assertEqual(result["changes"], [dict(id="5", name="Dialog - Help", oldName="Dialog",
+                change="modified", fields=["name"], categories=["命名"], groupId="2")])
+            self.assertEqual(read(view="overview")["groups"][0]["id"], "5")
+            self.assertEqual(read(view="overview", groupBy="module")["groups"][0]["id"], "2")
+            self.assertEqual(read(view="overview", groupBy="page")["groups"][0]["id"], "1")
+            details = read(view="detail", changeIds=["4", "5"])
+            self.assertEqual(details["missingChangeIds"], ["4"])
+            self.assertEqual(details["changes"][0]["fields"]["name"], ["Dialog", "Dialog - Help"])
+
+    def test_quick_detail_budget(self):
+        import quick
+        with tempfile.TemporaryDirectory() as d:
+            dbfile, index = Path(d) / "r.db", Path(d) / "r.quick"
+            meta = dict(jobId="x", scope=[], coverage=[3, 3], added=0, removed=0,
+                        modified=3, snapshots=[{"version": "1"}, {"version": "2"}])
+            with contextlib.closing(sqlite3.connect(dbfile)) as db:
+                db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY,data BLOB)")
+                db.execute("ATTACH DATABASE ? AS side", (str(index),))
+                db.execute("CREATE TABLE side.lookup(id TEXT PRIMARY KEY,seq INTEGER)")
+                for i in range(1, 4):
+                    node_info = dict(type="TEXT", name="标题", path=[])
+                    row = dict(id=str(i), change="modified", before=node_info, after=node_info,
+                               fields={str(k): ["字"*120, "字"*120] for k in range(100 if i == 1 else 40)})
+                    db.execute("INSERT INTO changes VALUES (?,?)", (i, engine.encode(row)))
+                    db.execute("INSERT INTO side.lookup VALUES (?,?)", (str(i), i))
+                db.commit()
+            for offset in range(3):
+                result = quick.read(dbfile, index, meta,
+                                    dict(view="detail", changeIds=["1","2","3"], offset=offset), 3)
+                self.assertLessEqual(len(engine.encode(result)), 48000)
+                self.assertEqual(result["returned"], 1)
+                self.assertEqual(result["nextOffset"], offset+1 if offset < 2 else None)
+                self.assertEqual(result["changes"][0]["id"], str(offset+1))
+                self.assertEqual(result["changes"][0].get("rowTruncated", False), offset == 0)
+
     def test_complete(self):
         import gzip
 

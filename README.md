@@ -44,6 +44,25 @@ Use decimal **strings** for versions. For current comparisons, use `toVersion: "
 * Use `view="export"` for the full ordered JSON Lines stream. On a trusted workstation with Python 3.11+ and SSH, run `python3 ops/export.py openwrt SHA256 changes.jsonl.gz` with the returned digest. Enter the private ticket at the hidden prompt within 15 minutes. The file contains private design metadata. Keep it outside Git. The worker streams a single verified download without paging through the model.
 * Use `view="page"` for detail. Default 10 items, maximum 50, about 48 KB per response. `complete` describes the computation. Check `returned`, `total`, `truncated`, `hasMore` and `nextOffset` for response coverage.
 
+### Quick review of large comparisons
+
+Both comparison tools support the following views. The original page, summary and export views are unchanged. Start with `figma_compare_versions`, then use `figma_compare_result` for the same comparison. Preserve fileKey, numeric versions, paths and nodeIds. The first overview, grouped compact or detail request builds a small local SQLite index from the comparison, including for previously cached pairs. Poll the same view through `queued` and `indexing_changes` until ready. Ungrouped compact reads directly from the existing result without waiting for this index.
+
+Example arguments for a synthetic comparison follow. Use a real file key and version pair when calling the tools.
+
+```json
+{"fileKey":"demo","fromVersion":"1","toVersion":"2","view":"overview","groupBy":"module","limit":50}
+{"fileKey":"demo","fromVersion":"1","toVersion":"2","view":"compact","groupBy":"module","offset":0,"limit":50}
+{"fileKey":"demo","fromVersion":"1","toVersion":"2","view":"detail","changeIds":["1:23","1:24"]}
+```
+
+* **overview** returns all affected groups in `groups` with id, name and count, sorted by descending count and then ID. No top-30 cutoff applies. Choose `groupBy` of `frame` (default, nearest FRAME including self), `page` (CANVAS) or `module` (outermost SECTION, otherwise outermost FRAME, otherwise page). Module boundaries are estimates. Each change counts once, on the new side for additions and edits and the old side for removals. A null ID covers ungrouped changes.
+* **compact** returns `changes` in comparison order with id, short name, change, changed field names and categories such as 位置, 样式, 文案 and 结构. Renames include oldName. Added and removed nodes have empty fields. Specify groupBy to include groupId for local batching. No field values, paths or hashes are returned.
+* **detail** requires 1–32 exact changed node IDs in `changeIds`. This selects rows within the original comparison. The independent `nodeIds` parameter changes the comparison scope. Results preserve first-requested order, deduplicate IDs and report missingChangeIds. Each row contains the original before/after summaries and modified field pairs in old/new order. Absent sides are null. The comparison stores previews and hashes for large values. Read pinned file nodes for raw values.
+* In all three views `totalChanges` is the comparison-wide change count within `scope`, and `coverage` counts old and new nodes examined. `total` counts groups, changes or matched IDs for the selected view. `returned` counts this page only. Use the returned `nextOffset` until null, keeping view and selection fixed. The default limit is 10 and maximum 50. A page may stop early to stay within approximately 48 KB. A single oversized row is shortened with `rowTruncated: true` so paging can advance. Use export to recover the original comparison row.
+
+A diff excludes unchanged triggers. The optional [repository review workflow](.agents/skills/figma-diff-review/SKILL.md) uses a private local checklist to resume imports, reconcile group counts and record checks of related screens and entry points across sessions.
+
 ## Benchmark
 
 Use a dedicated empty cache for each run. The harness expects a private disposable benchmark directory in BENCH_ROOT and FIGMA_API_KEY in its environment. Pass worker image, adapter image, file key and two pinned versions to ops/bench.sh with ops/bench.mjs on standard input. It records end-to-end processing, 20 warm reads and separate process high-water marks. Compare result.json from both IPC directories before switching the gateway. Keep private fixtures out of git.

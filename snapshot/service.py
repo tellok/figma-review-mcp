@@ -23,6 +23,7 @@ from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
+import quick
 from aggregate import report
 from engine import (
     RESERVE,
@@ -221,7 +222,7 @@ def cache_groups():
                 continue
             if entry.is_dir() and _RE_VERDIR.fullmatch(entry.name):
                 yield (entry,)
-            elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".tmp"):
+            elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".quick", ".quick2", ".tmp"):
                 results.setdefault(
                     entry.stem if entry.suffix != ".tmp" else entry.name, []
                 ).append(entry)
@@ -407,6 +408,7 @@ def comparison(root, params, dirs, hits, started):
     temp.unlink(missing_ok=True)
     begin = time.monotonic()
     result = compare(*dirs, temp, ids, source)
+    (root / (job + ".quick2")).unlink(missing_ok=True)
     temp.replace(root / (job + ".db"))
     result.update(
         compareMs=round((time.monotonic() - begin) * 1000),
@@ -507,6 +509,14 @@ def worker():
 
         try:
             key, versions, paths = params[:3]
+            if len(params) > 4 and params[4] == "quick":
+                progress("indexing_changes")
+                result = json.loads((root / (job + ".json")).read_bytes())
+                total = sum(result[k] for k in ("added", "modified", "removed"))
+                quick.build([root / v for v in versions], root / (job + ".db"),
+                            root / (job + ".quick2"), total)
+                jobs.pop(job, None)
+                continue
             if len(params) > 4 and params[4] == "aggregate":
                 progress("summarizing")
                 result = json.loads((root / (job + ".json")).read_bytes().decode())
@@ -952,7 +962,19 @@ def dispatch(name, a, token, warm=False):
         view = a.get("view", "page")
         limit_val = a.get("limit", 10)
         offset_val = a.get("offset", 0)
-        if view not in ("page", "summary", "export") or not 1 <= limit_val <= 50 or offset_val < 0:
+        if view == "detail":
+            selected = a.get("changeIds")
+            if not isinstance(selected, list) or not 1 <= len(selected) <= 32:
+                raise ValueError("changeIds")
+            for nid in selected:
+                valid(nid, _RE_NID)
+        elif "changeIds" in a:
+            raise ValueError("changeIds requires detail")
+        if "groupBy" in a and (view not in ("overview", "compact") or a["groupBy"] not in quick.TABLES):
+            raise ValueError("groupBy requires overview or compact")
+        if (view not in ("page", "summary", "export", *quick.VIEWS)
+                or type(limit_val) is not int or type(offset_val) is not int
+                or not 1 <= limit_val <= 50 or not 0 <= offset_val < 1 << 63):
             raise ValueError("page")
         if (
             scheduler
@@ -1018,8 +1040,15 @@ def dispatch(name, a, token, warm=False):
             cached_meta["added"] + cached_meta["modified"] + cached_meta["removed"]
         )
         if view != "page":
+            index = Path(base_job + ".quick2")
             gz = Path(base_job + ".gz")
-            if "aggregate" not in cached_meta or not gz.exists():
+            if view in quick.VIEWS:
+                if (view == "compact" and "groupBy" not in a) or index.is_file():
+                    return quick.read(Path(db_s), index, cached_meta, a, total)
+                task = "quick"
+            else:
+                task = "aggregate"
+            if task == "quick" or "aggregate" not in cached_meta or not gz.exists():
                 if job not in jobs or (
                     name == "figma_compare_versions"
                     and jobs[job]["state"] == "failed"
@@ -1029,7 +1058,7 @@ def dispatch(name, a, token, warm=False):
                     params = [key, list(versions), paths, list(ids)]
                     jobs[job] = {"state": "queued", "jobId": job, "complete": False}
                     pending.put_nowait(
-                        (job, Path(root_s), params + ["aggregate"], None, False)
+                        (job, Path(root_s), params + [task], None, False)
                     )
                 return jobs.get(
                     job, {"state": "summarizing", "complete": False, "jobId": job}
@@ -1173,7 +1202,7 @@ def dispatch(name, a, token, warm=False):
 
 def _dispatch_encoded(name, a, token):
     """Fast path for Handler.do_POST: caches encoded JSON bytes for immutable cached page/summary reads."""
-    if name == "figma_compare_result":
+    if name == "figma_compare_result" and "changeIds" not in a and "groupBy" not in a:
         view = a.get("view", "page")
         if view in ("page", "summary"):
             key = a.get("fileKey")
