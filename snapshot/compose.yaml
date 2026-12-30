@@ -1,15 +1,32 @@
 name: figma-snapshots
 services:
-  worker:
-    image: local/figma-review-worker:1.4.0
+  figma-review-mcp:
+    container_name: figma-review-mcp
+    image: local/figma-review-mcp:1.4.0
     pull_policy: never
     restart: unless-stopped
-    mem_limit: 256m
+    stop_grace_period: 35s
+    network_mode: host
+    environment:
+      MCP_TRANSPORT: http
+      SNAPSHOT_SOCKET: /ipc/snapshot.sock
+      FIGMA_PREWARM: ${FIGMA_PREWARM:-1}
+      FIGMA_AUTO_MIGRATE: ${FIGMA_AUTO_MIGRATE:-1}
+    mem_limit: ${FIGMA_MEMORY_LIMIT:-256m}
     cpus: 2
     pids_limit: 48
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    tmpfs:
+      - /ipc:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=1000,gid=1000
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     volumes:
-      - ./ipc:/ipc
       - ./data:/cache
+      - ${FIGMA_SECRETS_DIR:-/run/figma}:/run/figma:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1',18283,timeout=2); c.request('GET','/live'); assert c.getresponse().status==200"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+      start_period: 20s

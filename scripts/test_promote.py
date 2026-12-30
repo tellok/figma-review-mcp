@@ -19,8 +19,7 @@ class ChannelTests(unittest.TestCase):
             "source": "sha",
             "version": "1.2.10",
             "images": [
-                {"reference": image + ":v1.2.10", "digest": "sha256:" + str(i) * 64}
-                for i, image in enumerate(p.IMAGES, 1)
+                {"reference": p.IMAGE + ":v1.2.10", "digest": "sha256:" + "1" * 64}
             ],
         }
 
@@ -48,8 +47,7 @@ class ChannelTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_partial_repair_then_idempotent(self):
-        pair = dict(zip(p.IMAGES, [r["digest"] for r in self.record["images"]]))
-        aliases = {p.IMAGES[0]: pair[p.IMAGES[0]]}
+        aliases = {}
         writes = []
 
         def run(*args):
@@ -65,7 +63,7 @@ class ChannelTests(unittest.TestCase):
                 {
                     "digest": aliases[image]
                     if args[-1].endswith(":latest")
-                    else pair[image]
+                    else self.record["images"][0]["digest"]
                 }
             )
 
@@ -87,7 +85,7 @@ class ChannelTests(unittest.TestCase):
             for current in (1, 42):
                 gh.return_value.stdout = json.dumps({"id": current})
                 p.promote(self.record, "v1.2.10", "sha")
-        self.assertEqual(writes, [p.IMAGES[1], "github"])
+        self.assertEqual(writes, [p.IMAGE, "github"])
 
     def test_newer_or_unknown_registry_ref_blocks(self):
         with patch.object(p, "run", return_value="v1.2.10\nv2.0.0\nlatest"):
@@ -102,7 +100,12 @@ class ChannelTests(unittest.TestCase):
                 ):
                     p.needs_update("image", "v1.2.10", "expected")
 
-    def test_source_conflict_blocks_pair(self):
+    def test_reject_multiple_images(self):
+        self.record["images"] *= 2
+        with self.assertRaises(ValueError):
+            p.promote(self.record, "v1.2.10", "sha")
+
+    def test_source_conflict_blocks_promotion(self):
         with (
             patch.object(
                 p, "api", side_effect=[self.releases, {"object": {"sha": "moved"}}]

@@ -10,3 +10,16 @@ src/*
 !src/compat/
 !src/compat/**
 !src/http.ts
+!src/worker.ts
+!snapshot/
+snapshot/*
+!snapshot/engine.py
+!snapshot/service.py
+!snapshot/prewarm.py
+!snapshot/aggregate.py
+!snapshot/quick.py
+!snapshot/scanner/
+snapshot/scanner/*
+!snapshot/scanner/go.mod
+!snapshot/scanner/*.go
+snapshot/scanner/*_test.go

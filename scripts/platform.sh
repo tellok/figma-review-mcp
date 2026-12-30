@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-image="ghcr.io/tellok/figma-review-$COMPONENT"
+image="ghcr.io/tellok/figma-review-mcp"
 tag="v$VERSION-$ARCH"
 ref="$image:$tag"
 dir=.release-tmp
@@ -27,22 +27,7 @@ docker image inspect "$ref" | jq -e --arg arch "$ARCH" --arg source "$SOURCE" --
     .Config.Labels["org.opencontainers.image.version"]==$version) |
   {source:$source,version:$version,reference:$ref,imageId:.Id,layers:.RootFS.Layers,
     platform:([.Os,.Architecture,.Variant]|map(select(.!=null and .!=""))|join("/"))}' > "$dir/verified.json"
-run=(docker run --rm --platform "linux/$ARCH" --network none --read-only)
-if [[ "$COMPONENT" == mcp ]]; then
-  echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
-    "${run[@]}" -i -e FIGMA_API_KEY=fixture -e SNAPSHOT_SOCKET=/ipc/test.sock "$ref" |
-    jq -e '.result.tools | length==11 and any(.[]; .name=="get_figma_data")'
-else
-  "${run[@]}" "$ref" python -c 'import service; assert service.scheduler'
-  echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |
-    "${run[@]}" -i "$ref" /app/figscan | tail -1 | jq -e '.version=="1"'
-  if [[ "$ARCH" == amd64 ]]; then
-    # Exercise chmod restrictions without root privileges and keep a live parent PID for cleanup tests.
-    "${run[@]}" --init --user "$(id -u):$(id -g)" --tmpfs /tmp --tmpfs /cache -v "$PWD/snapshot/test_engine.py:/app/test_engine.py:ro" "$ref" python -m unittest -v test_engine 2>&1 | tee "$dir/tests.log"
-    grep -Eq '^Ran [1-9][0-9]* tests' "$dir/tests.log"
-    grep -Fx OK "$dir/tests.log"
-  fi
-fi
+bash scripts/container-test.sh "$ref" "$ARCH"
 # Existing digests were pulled and accepted again. Only new pushes need an archive.
 if [[ "${BUILD:-}" != true ]]; then
   exit 0

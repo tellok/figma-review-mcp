@@ -1,4 +1,4 @@
-"""Generate one Changesets plan for both images and reproduce its entire tree."""
+"""Generate one Changesets plan for the combined image and reproduce its entire tree."""
 
 import json
 import os
@@ -62,7 +62,6 @@ def plan(root):
         "bump": release["type"],
         "images": [
             "ghcr.io/tellok/figma-review-mcp",
-            "ghcr.io/tellok/figma-review-worker",
         ],
     }
 

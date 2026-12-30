@@ -1,15 +1,9 @@
 name: Deliver one verified platform
 description: Reuse a matching platform digest or build and accept a single image
 inputs:
-  component:
-    required: true
-    description: mcp or worker
   arch:
     required: true
     description: Target architecture
-  context:
-    required: true
-    description: Docker build directory
   token:
     required: true
     description: GHCR job token
@@ -19,14 +13,13 @@ runs:
     - id: target
       shell: bash
       env:
-        COMPONENT: ${{ inputs.component }}
         ARCH: ${{ inputs.arch }}
       run: bash scripts/platform.sh resolve
     - if: steps.target.outputs.build == 'true'
       uses: tellok/actions/github-actions/build-image@9df224593aad286a012adc6760fa7de7cb175e22
       with:
-        context: ${{ inputs.context }}
-        file: ${{ inputs.context }}/Dockerfile
+        context: .
+        file: ./Dockerfile
         platforms: linux/${{ inputs.arch }}
         tags: ${{ steps.target.outputs.ref }}
         labels: |
@@ -35,7 +28,6 @@ runs:
           org.opencontainers.image.version=${{ env.VERSION }}
     - shell: bash
       env:
-        COMPONENT: ${{ inputs.component }}
         ARCH: ${{ inputs.arch }}
         BUILD: ${{ steps.target.outputs.build }}
       run: bash scripts/platform.sh accept
@@ -53,8 +45,7 @@ runs:
     - shell: bash
       env:
         DIGEST: ${{ steps.publish.outputs.digest || steps.target.outputs.digest }}
-        COMPONENT: ${{ inputs.component }}
         ARCH: ${{ inputs.arch }}
       run: |
         [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
-        echo "$DIGEST" > ".release-tmp/$COMPONENT-$ARCH.digest"
+        echo "$DIGEST" > ".release-tmp/mcp-$ARCH.digest"

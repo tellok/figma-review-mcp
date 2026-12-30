@@ -42,6 +42,15 @@ jobs:
           FIGSCAN=/tmp/figscan-amd64 PYTHONPATH=snapshot python3 -m unittest -v snapshot/test_design_stdio.py
           python3 -m unittest discover -s scripts -v
 
+  container:
+    name: Combined image lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t local/figma-review-mcp:ci .
+      - run: bash scripts/container-test.sh local/figma-review-mcp:ci amd64
+
   perf-gate:
     name: Same-Runner A/B Performance Gate
     runs-on: ubuntu-latest
