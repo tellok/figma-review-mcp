@@ -31,7 +31,7 @@ const pair = {
     .optional()
     .describe("Optional subtree roots. Omit for the entire document."),
   offset,
-  groupBy: z.enum(["frame", "page"]).optional().describe("Overview only. Nearest frame (default) or page."),
+  groupBy: z.enum(["frame", "page", "module"]).optional().describe("Overview groups by nearest frame (default), page or module (outer section/frame). In compact, opt in to groupId."),
   changeIds: nodeIds.optional().describe("Required for detail only. 1-32 exact changed node IDs from compact, independent of subtree scope."),
   limit: z.number().int().min(1).max(50).optional().describe("Paginated views: default 10, maximum 50, approximately 48 KB. Follow nextOffset."),
   view: z.enum(["page", "summary", "export", "overview", "compact", "detail"]).optional().describe("Default page. overview lists all groups with counts. compact lists IDs, names, fields and categories. detail looks up changeIds. summary covers every change. export issues a private gzip JSONL ticket for all rows."),
@@ -46,11 +46,11 @@ const definitions: Record<string, [string, z.AnyZodObject]> = {
     z.object(snapshot),
   ],
   figma_compare_versions: [
-    "Compare by stable ID. Use view=summary for totals by frame/component/type or export for all rows. Page limit 1-50 (default 10). For current changes pass toVersion=latest. Pin returned resolvedToVersion for polling and pagination. A lookup error never returns cached data.",
+    "Compare by stable ID. Use overview for all groups, compact for a light list, detail with changeIds for specific rows, summary for totals or export for all rows. Page limit 1-50 (default 10). For current changes pass toVersion=latest. Pin returned resolvedToVersion for polling and pagination. A lookup error never returns cached data.",
     z.object(pair),
   ],
   figma_compare_result: [
-    "Reuse a comparison. view=summary counts all changes; export returns a private gzip JSONL ticket; page limit 1-50 (default 10). Pin numeric resolvedToVersion for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
+    "Reuse a comparison. Paginate overview or compact and pass exact changeIds to detail. view=summary counts all changes; export returns a private gzip JSONL ticket; page limit 1-50 (default 10). Pin numeric resolvedToVersion for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
     z.object(pair),
   ],
   figma_read_nodes: [
@@ -89,8 +89,8 @@ export async function snapshotRequest(
   const parsed = strictSchemas[name].parse(args);
   if ((parsed.view === "detail") !== (parsed.changeIds !== undefined))
     throw new Error("changeIds is required only for detail");
-  if (parsed.groupBy !== undefined && parsed.view !== "overview")
-    throw new Error("groupBy requires overview");
+  if (parsed.groupBy !== undefined && !["overview", "compact"].includes(parsed.view))
+    throw new Error("groupBy requires overview or compact");
   if (parsed.toVersion !== "latest") return rpc(name, parsed, token);
   // A changing target cannot safely address page N of a previous comparison.
   if (parsed.offset)

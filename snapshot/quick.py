@@ -9,6 +9,7 @@ from engine import connect, encode
 
 VIEWS = ("overview", "compact", "detail")
 BUDGET = 48000
+TABLES = {"frame": "frames", "page": "pages", "module": "modules"}
 CATEGORIES = {
     "位置": "x y rotation relativeTransform absoluteTransform absoluteBoundingBox absoluteRenderBounds size width height",
     "样式": "fills strokes strokeWeight strokeAlign strokeCap strokeJoin individualStrokeWeights strokeDashes effects opacity blendMode styles cornerRadius rectangleCornerRadii cornerSmoothing backgrounds backgroundColor visible",
@@ -27,12 +28,15 @@ def compact(row):
     labels = {LABEL.get(k, "其他") for k in fields}
     if not old or not new or [p[0] for p in old["path"][-1:]] != [p[0] for p in new["path"][-1:]]:
         labels.add("结构")
-    return dict(id=row["id"], name=(new or old)["name"][:80], change=row["change"],
-                fields=fields, categories=sorted(labels or {"其他"}))
+    result = dict(id=row["id"], name=(new or old)["name"][:80], change=row["change"],
+                  fields=fields, categories=sorted(labels or {"其他"}))
+    if old and new and "name" in fields:
+        result["oldName"] = old["name"][:80]
+    return result
 
 
 def build(dirs, source, dest, expected):
-    """One worker pass builds both rankings and the ID lookup. Publish only after close."""
+    """One worker pass builds all rankings and the ID lookup. Publish only after close."""
     tmp = dest.with_suffix(".quick.tmp")
     tmp.unlink(missing_ok=True)
     try:
@@ -47,8 +51,9 @@ def build(dirs, source, dest, expected):
                 PRAGMA journal_mode=OFF;
                 PRAGMA synchronous=OFF;
                 PRAGMA temp_store=FILE;
-                CREATE TABLE lookup(id TEXT PRIMARY KEY, seq INTEGER) WITHOUT ROWID;
-                CREATE TABLE counts(kind TEXT, id TEXT, name TEXT, n INTEGER,
+                CREATE TABLE lookup(id TEXT PRIMARY KEY, seq INTEGER, frame TEXT, page TEXT,
+                                    module TEXT) WITHOUT ROWID;
+                CREATE TABLE counts(kind TEXT, id TEXT, name TEXT, n INTEGER, side INTEGER,
                                     PRIMARY KEY(kind,id)) WITHOUT ROWID;
             """)
 
@@ -60,22 +65,32 @@ def build(dirs, source, dest, expected):
             for seq, raw in src.execute("SELECT seq,data FROM changes ORDER BY seq"):
                 row = json.loads(raw)
                 seen += 1
-                db.execute("INSERT INTO lookup VALUES (?,?)", (row["id"], seq))
                 side = int(row["after"] is not None)
                 node = row["after"] or row["before"]
-                groups = {node["type"]: (row["id"], node["name"])}
-                for nid, name in reversed(node["path"]):
-                    if "CANVAS" in groups and "FRAME" in groups:
-                        break
-                    groups.setdefault(kind(side, nid), (nid, name))
-                for key in ("FRAME", "CANVAS"):
+                # Walk from root to leaf. A section takes precedence over
+                # the outermost frame, while frame grouping uses the nearest.
+                groups = {}
+                for nid, name in [*node["path"], (row["id"], node["name"])]:
+                    typ = node["type"] if nid == row["id"] else kind(side, nid)
+                    if typ == "CANVAS":
+                        groups["page"] = (nid, name)
+                    elif typ == "SECTION":
+                        groups.setdefault("module", (nid, name))
+                    elif typ == "FRAME":
+                        groups.setdefault("outer", (nid, name))
+                        groups["frame"] = (nid, name)
+                groups.setdefault("module", groups.get("outer", groups.get("page", ("", ""))))
+                db.execute("INSERT INTO lookup VALUES (?,?,?,?,?)",
+                           (row["id"], seq, *(groups.get(k, ("", ""))[0] for k in TABLES)))
+                for key in TABLES:
                     nid, name = groups.get(key, ("", ""))
-                    db.execute("""INSERT INTO counts VALUES (?,?,?,1)
-                                  ON CONFLICT(kind,id) DO UPDATE SET n=n+1""",
-                               (key, nid, name[:100]))
+                    db.execute("""INSERT INTO counts VALUES (?,?,?,1,?)
+                                  ON CONFLICT(kind,id) DO UPDATE SET n=n+1,
+                                  name=CASE WHEN excluded.side>side THEN excluded.name ELSE name END,
+                                  side=max(side,excluded.side)""", (key, nid, name[:100], side))
             if seen != expected:
                 raise ValueError("comparison row count mismatch")
-            for table, key in (("frames", "FRAME"), ("pages", "CANVAS")):
+            for key, table in TABLES.items():
                 db.execute(f"""CREATE TABLE {table} AS SELECT id,name,n FROM counts
                                WHERE kind=? ORDER BY n DESC,id""", (key,))
             db.execute("DROP TABLE counts")
@@ -90,7 +105,7 @@ def _bounded(row, remaining):
     # addressable and signal that the export is required for the original row.
     result = {k: row[k] for k in ("id", "change")}
     result["rowTruncated"] = True
-    for key in ("name", "categories", "before", "after"):
+    for key in ("name", "oldName", "groupId", "categories", "before", "after"):
         if key in row:
             val = row[key]
             if key in ("before", "after") and val:
@@ -129,12 +144,12 @@ def read(source, index, meta, args, total):
             return stack.enter_context(contextlib.closing(
                 sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
 
-        if view != "compact":
+        if view != "compact" or "groupBy" in args:
             db = open_db(index)
         if view == "overview":
             group = args.get("groupBy", "frame")
             result["groupBy"] = group
-            table = "frames" if group == "frame" else "pages"
+            table = TABLES[group]
             total = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             cursor = db.execute(f"SELECT id,name,n FROM {table} WHERE rowid>? ORDER BY rowid LIMIT ?",
                                 (offset, limit))
@@ -156,6 +171,15 @@ def read(source, index, meta, args, total):
             else:
                 cursor = src.execute("SELECT data FROM changes WHERE seq>? ORDER BY seq LIMIT ?", (offset, limit))
                 items = (compact(json.loads(raw)) for raw, in cursor)
+                if "groupBy" in args:
+                    result["groupBy"] = args["groupBy"]
+                    # Only a fixed column name may enter the SQL expression.
+                    column = {"frame": "frame", "page": "page", "module": "module"}[args["groupBy"]]
+                    def grouped(rows):
+                        for item in rows:
+                            gid, = db.execute(f"SELECT {column} FROM lookup WHERE id=?", (item["id"],)).fetchone()
+                            yield dict(item, groupId=gid or None)
+                    items = grouped(items)
 
         remaining = BUDGET - len(encode(result)) - 256
         for item in items:

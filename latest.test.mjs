@@ -283,3 +283,33 @@ test('a long live read revalidates a same-version edit before returning data', a
     assert.equal(JSON.parse(result.content[0].text).lastModified,current);
     assert.equal(reads,2);
 });
+
+test('quick comparison views preserve scope and forward exact change IDs separately', async t=>{
+    const dir=mkdtempSync(tmpdir()+'/quick-');
+    const env={...process.env};
+    process.env.SNAPSHOT_SOCKET=dir+'/worker.sock';
+    const calls=[];
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req) body+=chunk;
+        calls.push(JSON.parse(body));
+        res.end(JSON.stringify({state:'ready',total:0,nextOffset:null}));
+    });
+    t.after(()=>{process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
+    await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
+    const args={fileKey:'demo',fromVersion:'1',toVersion:'2',nodeIds:['1:3'],paths:true};
+    for(const name of ['figma_compare_versions','figma_compare_result']) {
+        for(const more of [{view:'overview',groupBy:'page',limit:50},
+            {view:'compact',groupBy:'module',offset:20},{view:'detail',changeIds:['2:5']}]) {
+            const query={...args,...more};
+            await snapshotRequest(name,query,'fixture');
+            assert.deepEqual(calls.at(-1),{name,args:query});
+        }
+        for(const more of [{view:'detail'},{view:'detail',changeIds:[]},
+            {view:'overview',changeIds:['2:5']},{view:'page',groupBy:'frame'}])
+            await assert.rejects(snapshotRequest(name,{...args,...more},'fixture'));
+        const moving=await snapshotRequest(name,{...args,toVersion:'latest',view:'compact',offset:1},'fixture');
+        assert.equal(moving.error,'pin_resolved_version_for_pagination');
+    }
+    assert.equal(calls.length,6);
+});

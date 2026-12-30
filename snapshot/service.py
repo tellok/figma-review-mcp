@@ -222,7 +222,7 @@ def cache_groups():
                 continue
             if entry.is_dir() and _RE_VERDIR.fullmatch(entry.name):
                 yield (entry,)
-            elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".quick", ".tmp"):
+            elif entry.is_file() and entry.suffix in (".json", ".db", ".gz", ".quick", ".quick2", ".tmp"):
                 results.setdefault(
                     entry.stem if entry.suffix != ".tmp" else entry.name, []
                 ).append(entry)
@@ -408,7 +408,7 @@ def comparison(root, params, dirs, hits, started):
     temp.unlink(missing_ok=True)
     begin = time.monotonic()
     result = compare(*dirs, temp, ids, source)
-    (root / (job + ".quick")).unlink(missing_ok=True)
+    (root / (job + ".quick2")).unlink(missing_ok=True)
     temp.replace(root / (job + ".db"))
     result.update(
         compareMs=round((time.monotonic() - begin) * 1000),
@@ -514,7 +514,7 @@ def worker():
                 result = json.loads((root / (job + ".json")).read_bytes())
                 total = sum(result[k] for k in ("added", "modified", "removed"))
                 quick.build([root / v for v in versions], root / (job + ".db"),
-                            root / (job + ".quick"), total)
+                            root / (job + ".quick2"), total)
                 jobs.pop(job, None)
                 continue
             if len(params) > 4 and params[4] == "aggregate":
@@ -970,8 +970,8 @@ def dispatch(name, a, token, warm=False):
                 valid(nid, _RE_NID)
         elif "changeIds" in a:
             raise ValueError("changeIds requires detail")
-        if "groupBy" in a and (view != "overview" or a["groupBy"] not in ("frame", "page")):
-            raise ValueError("groupBy requires overview")
+        if "groupBy" in a and (view not in ("overview", "compact") or a["groupBy"] not in quick.TABLES):
+            raise ValueError("groupBy requires overview or compact")
         if (view not in ("page", "summary", "export", *quick.VIEWS)
                 or type(limit_val) is not int or type(offset_val) is not int
                 or not 1 <= limit_val <= 50 or not 0 <= offset_val < 1 << 63):
@@ -1040,10 +1040,10 @@ def dispatch(name, a, token, warm=False):
             cached_meta["added"] + cached_meta["modified"] + cached_meta["removed"]
         )
         if view != "page":
-            index = Path(base_job + ".quick")
+            index = Path(base_job + ".quick2")
             gz = Path(base_job + ".gz")
             if view in quick.VIEWS:
-                if view == "compact" or index.is_file():
+                if (view == "compact" and "groupBy" not in a) or index.is_file():
                     return quick.read(Path(db_s), index, cached_meta, a, total)
                 task = "quick"
             else:
