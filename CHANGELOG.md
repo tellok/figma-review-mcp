@@ -1,5 +1,16 @@
 # @tellok/figma-review-mcp
 
+## 1.4.0
+
+### Minor Changes
+
+- 5807185: Add a loopback Streamable HTTP server with separate authenticated review and compatibility endpoints while retaining standalone stdio support.
+- f823999: Add overview, compact and detail views for paginated review of large comparisons, with module grouping and exact change-ID lookup.
+
+### Patch Changes
+
+- 31dbd07: Fix worker release acceptance on noexec temporary filesystems while retaining the real SIGKILL and recovery checks.
+
 ## 1.3.3
 
 ### Patch Changes
