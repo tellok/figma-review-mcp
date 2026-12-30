@@ -214,16 +214,21 @@ class TestSnapshot(unittest.TestCase):
         client = engine._FigscanClient()
         self.addCleanup(client.close)
         marker = self.root / "attempts"
-        helper = self.root / "scanner"
-        helper.write_text(f"""#!{sys.executable}
+        # The client launches [FIGSCAN, "serve"]. Let the installed Python
+        # interpreter read "serve" as a script on the noexec test tmpfs.
+        helper = self.root / "serve"
+        helper.write_text(f"""
 import os, signal, sys
 sys.stdin.readline()
 with open({str(marker)!r}, 'a') as f:
     f.write('X')
 os.kill(os.getpid(), signal.SIGKILL)
 """)
-        helper.chmod(0o700)
-        with patch.dict(os.environ, FIGSCAN=str(helper)), self.assertRaises(engine.ScannerKilled) as caught:
+        with (
+            contextlib.chdir(self.root),
+            patch.dict(os.environ, FIGSCAN=sys.executable),
+            self.assertRaises(engine.ScannerKilled) as caught,
+        ):
             client.call("index", {})
         self.assertEqual(marker.read_text(), "X")
         self.assertTrue(service._failure(caught.exception)["retryable"])
