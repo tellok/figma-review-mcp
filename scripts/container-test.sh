@@ -27,7 +27,7 @@ echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |
   "${run[@]}" --rm -i "$image" /app/figscan | tail -1 | jq -e '.version=="1"'
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
   "${run[@]}" --rm -i --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -e FIGMA_API_KEY=fixture "$image" |
-  jq -se 'length==1 and (.[0].result.tools | length==11 and any(.[]; .name=="get_figma_data"))'
+  jq -se 'length==1 and (.[0].result.tools | length==12 and any(.[]; .name=="get_figma_data") and any(.[]; .name=="figma_get_skill_guide"))'
 
 cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" -e MCP_TRANSPORT=http "$image")
 probe() {
@@ -58,7 +58,29 @@ def rpc(path, method, params):
     assert response.status == 200
     return json.load(response)["result"]
 
-assert len(rpc("/mcp", "tools/list", {})["tools"]) == 10
+expected = set("""
+figma_get_file figma_get_file_nodes figma_get_file_versions figma_get_comments
+figma_prepare_snapshot figma_get_snapshot_info figma_compare_versions figma_compare_result
+figma_read_nodes figma_download_snapshot figma_get_skill_guide
+""".split())
+tools = rpc("/mcp", "tools/list", {})["tools"]
+assert len(tools) == len(expected) and {t["name"] for t in tools} == expected
+name = "ok-figma-ui-fidelity-delivery"
+uri = "skill://figma-review/" + name + "/SKILL.md"
+skill, = rpc("/mcp", "skills/list", {})["skills"]
+assert skill["uri"] == uri and rpc("/mcp", "skills/get", {"uri":uri})["skill"] == skill
+resources = rpc("/mcp", "resources/list", {})["resources"]
+assert len(resources) == 6 and resources == skill["resources"]
+def guide(args):
+    return rpc("/mcp","tools/call",dict(name="figma_get_skill_guide",arguments=args))["content"][0]["text"]
+assert name in guide({})
+for r in resources:
+    text = rpc("/mcp", "resources/read", {"uri":r["uri"]})["contents"][0]["text"]
+    assert text and text == guide(dict(skill=name,file=r["name"]))
+    assert len(text.encode()) == r["size"]
+    if r["name"].endswith(".py"):
+        compile(text, r["name"], "exec")
+
 assert [t["name"] for t in rpc("/compat", "tools/list", {})["tools"]] == ["get_figma_data"]
 root = service.ROOT / service._ns_name(service._token_digest("fixture"), "demo", False)
 if sys.argv[1] == "first":

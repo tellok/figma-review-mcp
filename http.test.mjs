@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -104,9 +106,50 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   }
   const [main, compat] = await Promise.all([connect("/mcp"), connect("/compat")]);
   const [primary, legacy] = await Promise.all([main.listTools(), compat.listTools()]);
-  assert.equal(primary.tools.length, 10);
+  assert.equal(primary.tools.length, 11);
   assert.ok(primary.tools.every(t => t.name !== "get_figma_data" && t.annotations.readOnlyHint));
   assert.deepEqual(legacy.tools.map(t => t.name), ["get_figma_data"]);
+  const skillName = "ok-figma-ui-fidelity-delivery";
+  const prefix = "skill://figma-review/" + skillName + "/";
+  const uri = prefix + "SKILL.md";
+  async function rpc(method, params = {}, path = "/mcp") {
+    const response = await send(path, "POST", {}, JSON.stringify({jsonrpc:"2.0", id:1, method, params}));
+    assert.equal(response.status, 200);
+    return JSON.parse(response.text);
+  }
+  const init = await rpc("initialize", {protocolVersion:"2025-03-26", capabilities:{},
+    clientInfo:{name:"test",version:"1"}});
+  assert.deepEqual(init.result.capabilities.extensions, {"io.modelcontextprotocol/skills":{}});
+  assert.match(init.result.instructions, /figma_get_skill_guide/);
+  const {skills} = (await rpc("skills/list")).result;
+  assert.deepEqual(skills.map(s => s.uri), [uri]);
+  assert.equal(skills[0].name, skillName);
+  assert.deepEqual((await rpc("skills/get", {uri})).result.skill, skills[0]);
+  assert.equal((await rpc("skills/get", {uri:uri+"?"})).error.code, -32002);
+  assert.equal((await rpc("skills/list", {cursor:"bad"})).error.code, -32602);
+  assert.equal((await rpc("skills/list", {}, "/compat")).error.code, -32601);
+  assert.equal((await rpc("resources/read", {uri}, "/compat")).error.code, -32601);
+  const guide = (args={}) => main.callTool({name:"figma_get_skill_guide", arguments:args});
+  const {resources} = (await rpc("resources/list")).result;
+  assert.deepEqual(resources, skills[0].resources);
+  assert.deepEqual(resources.map(r => r.name), ["SKILL.md", "references/version-diff.md",
+    "references/visual-diff-checklist.md", "scripts/diff_ledger.py",
+    "figma-diff-review/SKILL.md", "figma-diff-review/checklist.py"]);
+  for (const r of resources) {
+    const file = r.name;
+    const relative = file.startsWith("figma-diff-review/") ? file : skillName + "/" + file;
+    const expected = readFileSync(new URL("./.agents/skills/" + relative, import.meta.url), "utf8");
+    assert.equal(r.uri, prefix + file);
+    assert.equal(r.size, Buffer.byteLength(expected));
+    assert.equal(r.digest, "sha256:" + createHash("sha256").update(expected).digest("hex"));
+    assert.equal((await main.readResource({uri:r.uri})).contents[0].text, expected);
+    assert.equal((await guide({skill:skillName, file})).content[0].text, expected);
+    if (file === "SKILL.md") assert.equal((await guide()).content[0].text, expected);
+  }
+  for (const args of [{skill:"bad"}, {file:"../token"}, {file:"__proto__"}, {url:"x"}])
+    await assert.rejects(guide(args), /Invalid skill/);
+  await assert.rejects(compat.callTool({name:"figma_get_skill_guide",arguments:{}}), /Unknown tool/);
+  await assert.rejects(main.readResource({uri:prefix + "../token"}), /Unknown skill resource/);
   const compare = { name:"figma_compare_result", arguments:{fileKey:"demo",fromVersion:"1",
     toVersion:"2",view:"compact",groupBy:"module"} };
   const design = { name:"get_figma_data", arguments:{fileKey:"demo",nodeId:"1-2"} };
