@@ -8,6 +8,20 @@ Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `f
 
 For all eleven tools, follow the [worker guide](snapshot/README.md). On an ARM64 Mac with Go and Docker Desktop, `sh ops/build.sh` checks the builder, builds both images and runs the worker tests. Transfer images with docker save/load. Never build on the gateway host. Keep the existing cache directory and private IPC mount. Retain the previous images, compose file, registry and tool allowlist for rollback. Use the gateway name `figma-review`. The worker reuses existing indexes, result IDs and cache namespaces.
 
+## Native Streamable HTTP
+
+Set `MCP_TRANSPORT=http` to listen only on `127.0.0.1:18283`. Mount the bearer token at `/run/figma/token` and the Figma API key at `/run/figma/api-key` as read-only, single-line files. The service reads both at startup and ignores FIGMA_API_KEY in HTTP mode. For isolated tests, MCP_SECRET_DIR overrides the directory containing those two filenames. The default SNAPSHOT_SOCKET is `/ipc/snapshot.sock`. The same adapter image serves both paths directly using the SDK and the shared business handlers.
+
+| Path | Access | Result |
+| --- | --- | --- |
+| POST /mcp | Bearer | Ten review tools, including the quick comparison views |
+| POST /compat | Bearer | Only get_figma_data |
+| GET /live | No bearer required | Process liveness only, no upstream request or credential check |
+
+Use the exact Host header `127.0.0.1:18283` and omit Origin on every route. Both MCP routes require `Authorization: Bearer <token>`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Requests are stateless, with JSON responses and a 64 KiB request limit. Standalone GET event streams and session deletion return 405. Both tools/list and tools/call enforce the path's catalog. Do not expose the listener on a public interface. A container client must share the adapter's loopback network namespace. The HTTP process never launches a stdio child.
+
+Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. That mode uses FIGMA_API_KEY, exposes snapshot tools when SNAPSHOT_SOCKET is set and opens no HTTP port.
+
 ## get_figma_data
 
 Map the gateway tool directly to `get_figma_data(fileKey, nodeId?, depth?)`. It returns one MCP text item with metadata, nodes and globalVars. YAML is the default. Set OUTPUT_FORMAT=json for indented JSON. Node IDs accept URL hyphens and instance paths. Positive depth counts edges from the document or selected node. Failures set isError and start with "Error fetching file:".

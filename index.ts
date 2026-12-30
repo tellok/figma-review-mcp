@@ -1,6 +1,6 @@
 import { dataTool, getData } from "./src/data.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Endpoint } from "./src/http.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -9,8 +9,6 @@ import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { activity, snapshotRequest, snapshotTools } from "./src/snapshots.js";
 
-const apiKey = process.env.FIGMA_API_KEY;
-if (!apiKey) throw Error("Set FIGMA_API_KEY");
 const key = z.string().regex(/^[\w-]{1,128}$/);
 const file = {
   fileKey: key,
@@ -57,7 +55,7 @@ const catalog = [
   ...snapshotTools,
   dataTool,
 ];
-async function metadata(name: string, args: unknown) {
+async function metadata(name: string, args: unknown, apiKey: string) {
   const [suffix, , schema] = routes[name];
   if (suffix !== "/versions" && suffix !== "/comments") throw Error("Metadata only");
   const { fileKey, ...params } = schema.strict().parse(args);
@@ -65,14 +63,14 @@ async function metadata(name: string, args: unknown) {
   for (const [k, v] of Object.entries(params))
     if (v !== undefined) url.searchParams.set(k, String(v));
   const res = await fetch(url, {
-    headers: { "X-Figma-Token": apiKey! },
+    headers: { "X-Figma-Token": apiKey },
     redirect: "error",
     signal: AbortSignal.timeout(90000),
   });
   if (!res.ok) {
     await res.body?.cancel();
     if (res.status === 429)
-      await activity({ fileKey, retryAfter: res.headers.get("retry-after") }, apiKey!);
+      await activity({ fileKey, retryAfter: res.headers.get("retry-after") }, apiKey);
     throw Error(
       "Figma HTTP " +
         res.status +
@@ -95,27 +93,46 @@ async function metadata(name: string, args: unknown) {
     ? result.versions?.[0]?.id : undefined;
   await activity({
     fileKey, paths: false, head,
-  }, apiKey!);
+  }, apiKey);
   return result;
 }
-const server = new Server(
-  { name: "figma-review", version: "1.3.3" },
-  { capabilities: { tools: {} } },
-);
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: catalog,
-}));
-server.setRequestHandler(
-  CallToolRequestSchema,
-  async ({ params: { name, arguments: args } }) => {
-    if (!catalog.some((t) => t.name === name)) throw Error("Unknown tool");
-    if (name === dataTool.name) return getData(args, apiKey);
-    if (name === "figma_get_file" || name === "figma_get_file_nodes")
-      return getData(routes[name][2].strict().parse(args), apiKey, name);
-    const result = Object.hasOwn(routes, name)
-      ? await metadata(name, args)
-      : await snapshotRequest(name, args, apiKey);
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
-  },
-);
-await server.connect(new StdioServerTransport());
+function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
+  const tools = endpoint === "stdio" ? catalog : catalog
+    .filter(t => endpoint === "/compat" ? t.name === dataTool.name : t.name !== dataTool.name)
+    .map(t => ({ ...t, annotations: { readOnlyHint: true } }));
+  const server = new Server(
+    { name: "figma-review", version: "1.3.3" },
+    { capabilities: { tools: {} } },
+  );
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools,
+  }));
+  server.setRequestHandler(
+    CallToolRequestSchema,
+    async ({ params: { name, arguments: args } }) => {
+      if (!tools.some((t) => t.name === name)) throw Error("Unknown tool");
+      if (name === dataTool.name) return getData(args, apiKey);
+      if (name === "figma_get_file" || name === "figma_get_file_nodes")
+        return getData(routes[name][2].strict().parse(args), apiKey, name);
+      const result = Object.hasOwn(routes, name)
+        ? await metadata(name, args, apiKey)
+        : await snapshotRequest(name, args, apiKey);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    },
+  );
+  return server;
+}
+
+const mode = process.env.MCP_TRANSPORT ?? "stdio";
+if (mode === "http") {
+  process.env.SNAPSHOT_SOCKET ||= "/ipc/snapshot.sock";
+  const { listenHttp } = await import("./src/http.js");
+  listenHttp(createMcpServer);
+} else if (mode === "stdio") {
+  const apiKey = process.env.FIGMA_API_KEY;
+  if (!apiKey) throw Error("Set FIGMA_API_KEY");
+  const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+  await createMcpServer("stdio", apiKey).connect(new StdioServerTransport());
+} else {
+  throw Error("MCP_TRANSPORT must be http or stdio");
+}
