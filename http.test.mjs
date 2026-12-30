@@ -123,7 +123,12 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   assert.match(init.result.instructions, /figma_get_skill_guide/);
   const {skills} = (await rpc("skills/list")).result;
   assert.deepEqual(skills.map(s => s.uri), [uri]);
-  assert.equal(skills[0].name, skillName);
+  const [manifest] = skills;
+  assert.deepEqual(Object.keys(manifest).sort(), ["frontmatter", "resources", "uri"]);
+  assert.equal(manifest.frontmatter.name, skillName);
+  assert.ok(manifest.frontmatter.description.trim());
+  assert.equal(manifest.uri, prefix + "SKILL.md");
+  assert.ok(manifest.resources.reduce((n, r) => n + r.size, 0) <= 16 * 1024 * 1024);
   assert.deepEqual((await rpc("skills/get", {uri})).result.skill, skills[0]);
   assert.equal((await rpc("skills/get", {uri:uri+"?"})).error.code, -32002);
   assert.equal((await rpc("skills/list", {cursor:"bad"})).error.code, -32602);
@@ -131,7 +136,8 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   assert.equal((await rpc("resources/read", {uri}, "/compat")).error.code, -32601);
   const guide = (args={}) => main.callTool({name:"figma_get_skill_guide", arguments:args});
   const {resources} = (await rpc("resources/list")).result;
-  assert.deepEqual(resources, skills[0].resources);
+  assert.deepEqual(manifest.resources, resources.map(({uri, digest, size}) => ({uri, digest, size})));
+  assert.equal(new Set(manifest.resources.map(r => r.uri)).size, 6);
   assert.deepEqual(resources.map(r => r.name), ["SKILL.md", "references/version-diff.md",
     "references/visual-diff-checklist.md", "scripts/diff_ledger.py",
     "figma-diff-review/SKILL.md", "figma-diff-review/checklist.py"]);
