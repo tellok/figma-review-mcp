@@ -1,12 +1,12 @@
 {
-  "base": "93723032c1c7cfdbc0a9d08732d456b0b0a92fb1",
+  "base": "37c6d9dc828f9016638b1ff3261666786ea5b4fd",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.5.0",
-  "version": "1.6.0",
+  "old": "1.6.0",
+  "version": "1.6.1",
   "changesets": [
-    "bundle-fidelity-skill"
+    "gateway-skill-manifest"
   ],
-  "bump": "minor",
+  "bump": "patch",
   "images": [
     "ghcr.io/tellok/figma-review-mcp"
   ]

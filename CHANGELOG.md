@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.6.1
+
+### Patch Changes
+
+- 6084eb2: Restore nested Skill frontmatter and minimal resource integrity records for gateway discovery. Keep the six files, standalone resource metadata and guide tool unchanged.
+
 ## 1.6.0
 
 ### Minor Changes
