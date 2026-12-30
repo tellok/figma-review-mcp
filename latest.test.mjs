@@ -182,3 +182,104 @@ test('overlapping reads of the same version cannot share different revisions', a
     assert.equal(JSON.parse(second.content[0].text).document.name,current);
     assert.equal(JSON.parse((await first).content[0].text).document.name,old);
 });
+
+test('design reads bound retries and return structured pending and transient states', async t => {
+    const dir=mkdtempSync(tmpdir()+'/recover-');
+    const env={...process.env};
+    process.env.SNAPSHOT_SOCKET=dir+'/worker.sock';
+    process.env.FIGMA_HEAD_TTL_MS='10000';
+    let mode, calls;
+    const stamp='2026-12-30T06:16:39Z';
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await (const chunk of req) body+=chunk;
+        const {name,args}=JSON.parse(body);
+        calls.push(name);
+        const send=value=>res.end(JSON.stringify(value));
+        const head={state:'ready',version:'42',latest:true,paths:false,lastModified:stamp};
+        if(name==='design_head'){
+            if(mode==='closed' || (mode==='recover' && calls.length===1)) return req.socket.destroy();
+            if(mode==='503' && calls.length===1) return send({state:'error',status:503});
+            if(mode==='limited') return send({state:'error',status:429,retryAfter:123});
+            if(mode==='denied') return send({state:'error',status:403});
+            if(mode==='busy') return send({state:'busy'});
+            if(mode==='mismatch' && calls.length>2) assert.equal(args.maxAgeMs,0);
+            else assert.equal(args.maxAgeMs,3000);
+            return send(head);
+        }
+        if(name==='figma_prepare_snapshot'){
+            if(mode==='lost-submit') return req.socket.destroy();
+            return send({state:'queued',jobId:'abc'});
+        }
+        if(mode==='mismatch') return send({state:'failed',error:'RevisionMismatch'});
+        if(mode==='pending' || mode==='lost-submit' || mode==='crash'){
+            if(args.waiting && mode==='crash')
+                return send({state:'failed',error:'BrokenPipeError',retryable:true,jobId:'abc'});
+            return send({state:'not_found',stage:'indexing'});
+        }
+        send({...head,data:{version:'42',lastModified:stamp}});
+    });
+    t.after(()=>{process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
+    await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
+    const run=async scenario=>{
+        mode=scenario;
+        calls=[];
+        process.env.FIGMA_READ_TIMEOUT_MS=mode==='pending'?'250':'3000';
+        return getData({fileKey:'file'},'x','figma_get_file');
+    };
+    for(const scenario of ['recover','503']){
+        assert.equal((await run(scenario))._meta.version,'42');
+        assert.deepEqual(calls,['design_head','design_head','design_rest']);
+    }
+    for(const [scenario,code,count] of [
+        ['closed','worker_unavailable',2],['lost-submit','worker_unavailable',3],
+        ['limited','upstream_unavailable',1],['busy','busy',1],
+        ['mismatch','revision_changed',3],['crash','worker_unavailable',4],
+        ['pending','snapshot_pending',4],
+    ]){
+        const result=await run(scenario);
+        assert.ok(!result.isError);
+        const status=JSON.parse(result.content[0].text);
+        assert.equal(status.error,code);
+        assert.equal(status.retryable,true);
+        assert.equal(status.complete,false);
+        assert.equal(calls.length,count,scenario);
+        if(mode==='limited') assert.equal(status.retryAfter,123);
+        if(mode==='pending') {
+            assert.equal(status.stage,'indexing');
+            assert.equal(status.jobId,'abc');
+        }
+    }
+    assert.ok((await run('denied')).isError);
+    assert.equal(calls.length,1);
+});
+
+test('a long live read revalidates a same-version edit before returning data', async t=>{
+    const dir=mkdtempSync(tmpdir()+'/slow-');
+    const env={...process.env};
+    const now=Date.now;
+    let elapsed=0, probes=0, reads=0;
+    Date.now=()=>now()+elapsed;
+    process.env.SNAPSHOT_SOCKET=dir+'/test.sock';
+    process.env.FIGMA_HEAD_TTL_MS='1000';
+    const old='2026-12-30T06:16:08Z', current='2026-12-30T06:16:39Z';
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req) body+=chunk;
+        const {name,args}=JSON.parse(body);
+        const common={state:'ready',latest:true,version:'42',paths:false};
+        if(name==='design_head'){
+            probes++;
+            if(probes>1) assert.equal(args.maxAgeMs,0);
+            return res.end(JSON.stringify({...common,lastModified:probes===1?old:current}));
+        }
+        if(++reads===1) elapsed+=10000;
+        res.end(JSON.stringify({...common,lastModified:args.lastModified,
+            data:{version:'42',lastModified:args.lastModified}}));
+    });
+    t.after(()=>{Date.now=now;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
+    await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
+    const result=await getData({fileKey:'demo'},'x','figma_get_file');
+    assert.equal(JSON.parse(result.content[0].text).lastModified,current);
+    assert.equal(reads,2);
+});

@@ -166,12 +166,14 @@ export function rpc(
   name: string,
   args: unknown,
   token: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, any>> {
   const body = JSON.stringify({ name, args });
   return new Promise((resolve, reject) => {
     const req = request(
       {
         agent: rpcAgent,
+        signal,
         socketPath: process.env.SNAPSHOT_SOCKET,
         path: "/rpc",
         method: "POST",
@@ -206,7 +208,7 @@ export function rpc(
         });
       },
     );
-    req.on("timeout", () => req.destroy(new Error("Snapshot service timeout")));
+    req.on("timeout", () => req.destroy(Object.assign(new Error("Snapshot service timeout"), { code: "ETIMEDOUT" })));
     req.on("error", reject);
     req.end(body);
   });

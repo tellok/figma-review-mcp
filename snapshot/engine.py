@@ -10,6 +10,7 @@ import json
 import multiprocessing
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -40,6 +41,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class ScannerKilled(ConnectionError):
+    """The OS killed the helper during a request. The cause is unknown."""
+
+
 class _FigscanClient:
     """Persistent Go figscan serve helper: eliminates subprocess spawn and index reload overhead."""
 
@@ -57,8 +62,11 @@ class _FigscanClient:
             except Exception:
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=2)
                 except Exception:
                     pass
+            if self._proc.stdout:
+                self._proc.stdout.close()
             self._proc = None
             self._bin = None
 
@@ -106,6 +114,10 @@ class _FigscanClient:
                     )
                 except (BrokenPipeError, OSError):
                     self._close_locked()
+                    # Replaying the same build immediately after SIGKILL can
+                    # compound memory pressure. Restart on the next request.
+                    if proc.returncode == -signal.SIGKILL:
+                        raise ScannerKilled from None
                     if attempt == 1:
                         raise
 
@@ -1465,7 +1477,7 @@ def upgrade_version_dir(path, base_dir=None, min_free=None):
         lk.release()
 
 
-def build_index(tmp, version):
+def build_index(tmp, version, checkpoint=None):
     """Link to one immutable full checkpoint, never to a chain of deltas."""
     raw = tmp / "file.json"
     index = tmp / "index.db"
@@ -1473,7 +1485,7 @@ def build_index(tmp, version):
     delta = tmp / "delta.db"
     delta_idx = tmp / "delta.idx"
     bases = []
-    for v in tmp.parent.iterdir():
+    for v in ([checkpoint] if checkpoint else tmp.parent.iterdir()):
         if not v.name.isdecimal():
             continue
         try:
@@ -1593,7 +1605,7 @@ class RevisionMismatch(ValueError):
     """The Figma revision changed between probe and download."""
 
 
-def snapshot(root, key, version, token, paths, progress, expected_modified=None, latest=False):
+def snapshot(root, key, version, token, paths, progress, expected_modified=None, latest=False, checkpoint=None):
     if latest and not expected_modified:
         raise ValueError("latest snapshot requires a revision")
     dest = root / version
@@ -1620,7 +1632,7 @@ def snapshot(root, key, version, token, paths, progress, expected_modified=None,
         progress("indexing", version)
         indexing = time.monotonic()
         try:
-            info = build_index(tmp, version)
+            info = build_index(tmp, version, checkpoint)
         except ValueError as exc:
             if latest and "wrong version or incomplete file" in str(exc):
                 raise RevisionMismatch from exc

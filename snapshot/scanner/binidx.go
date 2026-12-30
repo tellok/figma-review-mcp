@@ -81,12 +81,12 @@ type BinaryIndex struct {
 }
 
 func (b *BinaryIndex) ApproxBytes() int64 {
-	return int64(len(b.Nodes))*72 +
-		int64(len(b.Hashes)) +
-		int64(len(b.Strings)) +
-		int64(len(b.Children)) +
-		int64(len(b.HTPos))*4 +
-		int64(len(b.Kinds))*32 + 1024
+	return int64(cap(b.Nodes))*80 +
+		int64(cap(b.Hashes)) +
+		int64(cap(b.Strings)) +
+		int64(cap(b.Children)) +
+		int64(cap(b.HTPos))*4 +
+		int64(cap(b.Kinds))*32 + 1024
 }
 
 func (b *BinaryIndex) IDStr(n *NodeRec) string   { return string(b.Strings[n.IDOff : n.IDOff+n.IDLen]) }

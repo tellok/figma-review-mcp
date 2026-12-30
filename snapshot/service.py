@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import http.client
 import http.server
 import json
 import os
@@ -97,6 +98,11 @@ class _BoundedLRU:
         for k in [k for k in self._data if isinstance(k, tuple) and k and str(k[0]).startswith(prefix)]:
             _, sz = self._data.pop(k)
             self._bytes -= sz
+
+    def discard(self, key):
+        old = self._data.pop(key, None)
+        if old is not None:
+            self._bytes -= old[1]
 
     def clear(self):
         self._data.clear()
@@ -354,6 +360,11 @@ def migrate_legacy_cache(max_dirs=MIGRATE_MAX_PER_SWEEP):
     return upgraded
 
 
+# Only the single writer uses these hints. A missing/evicted checkpoint
+# simply results in a fresh build. Never use the hint as a read target.
+_design_bases = _BoundedLRU(128)
+
+
 def prepare(root, key, versions, token, paths, progress, warm=False, modified=None, latest=False):
     required = {root / v for v in versions}
     dirs = []
@@ -364,7 +375,17 @@ def prepare(root, key, versions, token, paths, progress, warm=False, modified=No
             with lock:
                 reclaim(required, pressure=True)
         # snapshot rechecks actual free space before starting the download.
-        dirs.append(snapshot(root, key, v, token, paths, progress, modified, latest))
+        if modified is None:
+            dirs.append(snapshot(root, key, v, token, paths, progress))
+            continue
+        family = (ROOT, _ns_name(_token_digest(token), key, paths), latest)
+        checkpoint = _design_bases.get(family)
+        if checkpoint and not (checkpoint / "file.json").is_file():
+            checkpoint = None
+        dest = snapshot(root, key, v, token, paths, progress, modified, latest, checkpoint)
+        if not is_delta_dir(dest):
+            _design_bases.put(family, dest)
+        dirs.append(dest)
     return dirs
 
 
@@ -435,6 +456,21 @@ def warm_submit(token, args):
         if pending.qsize() >= 6 or shutil.disk_usage(ROOT).free < RESERVE:
             return "busy"
         return dispatch("figma_compare_versions", args, token, warm=True)["state"]
+
+
+def _failure(exc):
+    status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+    transient = status in (408, 429, 500, 502, 503, 504) if status else isinstance(
+        exc, (ConnectionError, TimeoutError, urllib.error.URLError, http.client.IncompleteRead, EOFError)
+    )
+    result = dict(error=type(exc).__name__, retryable=transient, complete=False)
+    if status:
+        result.update(status=status, error=f"HTTPError {status}")
+    if transient:
+        header = exc.headers.get("Retry-After") if status and exc.headers else None
+        if header or status == 429:
+            result["retryAfter"] = retry_seconds(header)
+    return result
 
 
 def worker():
@@ -516,21 +552,14 @@ def worker():
             jobs.pop(job, None)
             print(job[:10], "ready", result["jobMs"], hits, flush=True)
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
-            code = type(err).__name__
-            if isinstance(err, urllib.error.HTTPError):
-                code += " " + str(err.code)
-                if err.code == 429 and scheduler:
-                    scheduler.backoff(token, err.headers.get("Retry-After"))
-            jobs[job] = {
-                "jobId": job,
-                "state": "failed",
-                "complete": False,
-                "error": code,
-                "retryAfter": retry_seconds(err.headers.get("Retry-After"))
-                if isinstance(err, urllib.error.HTTPError) and err.code == 429
-                else None,
-            }
-            print(job[:10], code, flush=True)
+            failure = _failure(err)
+            if failure["retryable"]:
+                failure.setdefault("retryAfter", 2)
+            if failure.get("status") == 429 and scheduler:
+                scheduler.backoff(token, failure["retryAfter"])
+            with lock:
+                jobs[job] = dict(jobId=job, state="failed", **failure)
+            print(job[:10], failure["error"], flush=True)
         finally:
             del progress
             token = None
@@ -562,6 +591,7 @@ def valid(s, pattern):
 # Only the resident cache may contact Figma for design reads. Network I/O
 # never holds the snapshot/eviction lock or blocks unrelated metadata calls.
 _variant_cache = _BoundedLRU(64, max_bytes=12 << 20)
+_heads = _BoundedLRU(128, max_bytes=1 << 20)
 _flights = {}
 _network_slots = threading.BoundedSemaphore(3)
 
@@ -592,8 +622,8 @@ def _modified(value):
 
 
 def _design_namespace(ns, version, modified, latest=False):
-    # Separate roots also isolate .partial, job/status, SQLite, checkpoint
-    # and delta selection. No mutable pointer or destructive invalidation.
+    # Separate revisions own .partial, job/status and delta files. Only
+    # immutable full indexes can be hard-linked across these roots.
     # Every pre-1.3.2 snapshot was downloaded with an explicit version.
     return digest(encode(["design-live-v1" if latest else "design-v2", ns, version, modified]))
 
@@ -624,6 +654,16 @@ def _cache_fetch(name, a, token):
     modified = None if probe else _modified(a.get("lastModified"))
     identity = (_token_digest(token), key, name, endpoint, encode(params), version, modified, latest)
     with lock:
+        if probe and identity not in _flights:
+            # An explicit zero always probes. Invalidate before I/O so failures
+            # (including revoked access) can never fall back to a previous head.
+            age_limit = min(3000, max(0, int(a.get("maxAgeMs", 0))))
+            prior = _heads.get(identity)
+            if prior:
+                age = (time.monotonic() - prior[0]) * 1000
+                if age < age_limit:
+                    return dict(prior[1], cacheHit=True, headAgeMs=int(age))
+                _heads.discard(identity)
         cached = None if probe else _variant_cache.get(identity)
         if cached is not None:
             return dict(json.loads(cached), cacheHit=True)
@@ -639,6 +679,7 @@ def _cache_fetch(name, a, token):
         return future.result(timeout=22)
     try:
         with _network_slots:
+            checked = time.monotonic()
             try:
                 data = _upstream(key, token, endpoint, params, (2 if probe else 6) << 20)
             except OverflowError:
@@ -659,6 +700,9 @@ def _cache_fetch(name, a, token):
                       paths=params.get("geometry") == "paths")
         if probe:
             result["name"] = data.get("name")
+            head_size = len(encode(result)) + 128
+            result["checkedAt"] = time.time_ns() // 1000000
+            result["headAgeMs"] = 0
         else:
             if ("nodes" if endpoint else "document") not in data:
                 raise ValueError("unexpected response")
@@ -668,20 +712,18 @@ def _cache_fetch(name, a, token):
                 raise OverflowError
             with lock:
                 _variant_cache.put(identity, packed, len(packed))
-    except urllib.error.HTTPError as exc:
-        result = dict(state="error", status=exc.code)
-        if exc.code == 429 and scheduler:
-            scheduler.backoff(token, exc.headers.get("Retry-After"))
-    except RevisionMismatch:
-        result = dict(state="error", error="RevisionMismatch")
     except OverflowError:
         result = dict(state="too_large", truncated=True)
-    except Exception:
-        result = dict(state="error")
-    finally:
-        with lock:
-            _flights.pop(identity, None)
-    future.set_result(result)
+    except Exception as exc:
+        result = dict(state="error", **_failure(exc))
+        if result.get("status") == 429 and scheduler:
+            scheduler.backoff(token, result["retryAfter"])
+    with lock:
+        if probe and result["state"] == "ready":
+            if head_size <= 1 << 20:
+                _heads.put(identity, (checked, result), head_size)
+        future.set_result(result)
+        _flights.pop(identity, None)
     return result
 
 
@@ -1056,8 +1098,12 @@ def dispatch(name, a, token, warm=False):
     if st_dir is None or not path.is_dir():
         if name in ("design_tree", "design_rest") and a.get("waiting"):
             job = jobs.get(_job_hash(ns, key, (version,), paths, ()))
-            if job and job["state"] == "failed":
-                return job
+            if job:
+                if job["state"] == "failed":
+                    return job
+                return dict(state="not_found", stage=job["state"], jobId=job["jobId"], complete=False)
+            # Lost queue state after a worker restart or eviction.
+            return dict(state="error", error="SnapshotLost", retryable=True, retryAfter=1)
         return {"state": "not_found", "complete": False}
     if scheduler:
         scheduler.record(token, key, paths, a.get("nodeIds", [])[:32])
@@ -1303,7 +1349,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as err:  # noqa: BLE001 - isolate failures without exposing secrets
             if not body_read:
                 self.close_connection = True
-            answer = {"state": "error", "error": type(err).__name__, "complete": False}
+            answer = dict(state="error", **_failure(err))
             data = encode(answer)
         conn_hdr = "Connection: close\r\n" if self.close_connection else ""
         resp = (

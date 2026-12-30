@@ -208,6 +208,113 @@ class TestSnapshot(unittest.TestCase):
         with self.assertRaises(ValueError):
             service._rest_snapshot(path, info, "1", False, dict(tool="figma_get_file"))
 
+    def test_scanner_kill_does_not_replay(self):
+        import os
+        import sys
+        client = engine._FigscanClient()
+        self.addCleanup(client.close)
+        marker = self.root / "attempts"
+        helper = self.root / "scanner"
+        helper.write_text(f"""#!{sys.executable}
+import os, signal, sys
+sys.stdin.readline()
+with open({str(marker)!r}, 'a') as f:
+    f.write('X')
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+        helper.chmod(0o700)
+        with patch.dict(os.environ, FIGSCAN=str(helper)), self.assertRaises(engine.ScannerKilled) as caught:
+            client.call("index", {})
+        self.assertEqual(marker.read_text(), "X")
+        self.assertTrue(service._failure(caught.exception)["retryable"])
+        raw = self.root / "file.json"
+        raw.write_bytes(engine.encode(dict(version="42", document=node(0))))
+        ok, _, result, _ = client.call("index", dict(
+            raw=str(raw), version="42", outDb=str(self.root / "out.db")))
+        self.assertTrue(ok)
+        self.assertEqual(result["version"], "42")
+
+    def test_head_freshness_and_access(self):
+        from urllib.error import HTTPError
+        args = dict(fileKey="demo", maxAgeMs=2000)
+        def probe(token="a", **options):
+            return service._cache_fetch("design_head", dict(args, **options), token)
+        with (patch.object(service, "_heads", service._BoundedLRU(16)),
+              patch.object(service.time, "monotonic", return_value=1) as now,
+              patch.object(service, "_upstream") as fetch):
+            fetch.return_value = dict(version="42", lastModified="2026-01-01T00:00:00Z")
+            self.assertFalse(probe()["cacheHit"])
+            now.return_value = 2
+            self.assertEqual(probe()["headAgeMs"], 1000)
+            self.assertFalse(probe("b")["cacheHit"])
+            self.assertFalse(probe(paths=True)["cacheHit"])
+            self.assertFalse(probe(version="42")["cacheHit"])
+            now.return_value = 3
+            fetch.return_value = dict(version="42", lastModified="2026-01-01T00:00:02Z")
+            self.assertEqual(probe()["lastModified"], fetch.return_value["lastModified"])
+            fetch.side_effect = HTTPError("fixture", 403, "denied", {}, None)
+            self.assertFalse(probe(maxAgeMs=0)["retryable"])
+            self.assertEqual(probe()["status"], 403)
+            self.assertEqual(fetch.call_count, 7)
+            fetch.side_effect = HTTPError("fixture", 429, "slow", {"Retry-After": "17"}, None)
+            self.assertEqual(probe()["retryAfter"], 17)
+            self.assertTrue(service._failure(BrokenPipeError())["retryable"])
+            self.assertFalse(service._failure(ValueError())["retryable"])
+
+    def test_shared_head_across_clients(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        def fetch(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return dict(version="42", lastModified="2026-01-01T00:00:00Z")
+        with (patch.object(service, "_upstream", side_effect=fetch) as upstream,
+              ThreadPoolExecutor(max_workers=8) as pool):
+            def probe():
+                return service._cache_fetch("design_head", dict(fileKey="demo", maxAgeMs=2000), "shared")
+            futures = [pool.submit(probe) for _ in range(8)]
+            self.assertTrue(entered.wait(5))
+            release.set()
+            for f in futures:
+                self.assertEqual(f.result()["version"], "42")
+            self.assertEqual(upstream.call_count, 1)
+
+    def test_design_delta_isolation_and_eviction(self):
+        import shutil
+        def build(edit, token="a", latest=True, paths=False):
+            stamp = f"2026-01-01T00:00:0{edit}Z"
+            ns = service._ns_name(service._token_digest(token), "file", paths)
+            root = self.root / service._design_namespace(ns, "42", stamp, latest)
+            root.mkdir()
+            def download(raw, *_):
+                raw.write_bytes(engine.encode(dict(version="42", lastModified=stamp, document=node(
+                    0, node(1, text="x" * edit), node(2, text="unchanged")))))
+                return "fixture"
+            with patch.object(engine, "download", download):
+                dest, = service.prepare(root, "file", ["42"], token, paths, lambda *_: None,
+                                        modified=stamp, latest=latest)
+            info = engine.read_version_info(dest)
+            for nid, text in [("1", "x"*edit), ("2", "unchanged")]:
+                tree = service.design_tree(dest, info, "42", nid, 1, paths)
+                self.assertEqual(tree["data"]["document"]["characters"], text)
+            return dest, info["indexMode"]
+
+        with patch.object(service, "ROOT", self.root):
+            base, mode = build(0)
+            self.assertEqual(mode, "full")
+            delta, mode = build(1)
+            self.assertEqual(mode, "sparse")
+            self.assertTrue((base / "index.db").samefile(delta / "index.db"))
+            self.assertEqual(build(2)[1], "sparse")
+            self.assertEqual(build(2, token="b")[1], "full")
+            self.assertEqual(build(2, latest=False)[1], "full")
+            self.assertEqual(build(2, paths=True)[1], "full")
+            shutil.rmtree(base)
+            self.assertEqual(build(3)[1], "full")
+            value = service.design_tree(delta, engine.read_version_info(delta), "42", "1", 1)
+            self.assertEqual(value["data"]["document"]["characters"], "x")
+
     def test_design_download_query(self):
         from io import BytesIO
         with patch.object(engine.urllib.request, "build_opener") as factory:
