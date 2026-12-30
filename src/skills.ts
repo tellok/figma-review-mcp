@@ -32,7 +32,12 @@ const files = paths.map(path => {
 const resources = files.map(f => f.resource);
 const frontmatter = z.object({name:z.literal(name), description:z.string().min(1)})
   .parse(load(files[0].text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/)?.[1] ?? ""));
-const skill = { ...frontmatter, uri, resources };
+// Skills manifests use integrity records. Keep display metadata in resources/list.
+const skill = {
+  uri,
+  frontmatter,
+  resources: resources.map(({ uri, digest, size }) => ({ uri, digest, size })),
+};
 const args = z.object({
   skill: z.literal(name).default(name),
   file: z.enum(paths).default("SKILL.md"),

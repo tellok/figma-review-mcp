@@ -32,7 +32,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
 cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" -e MCP_TRANSPORT=http "$image")
 probe() {
   docker exec -i "$cid" python - "$1" <<'PY'
-import http.client, json, os, signal, stat, sys, time
+import hashlib, http.client, json, os, stat, sys, time
 from pathlib import Path
 import engine, service
 
@@ -70,14 +70,24 @@ uri = "skill://figma-review/" + name + "/SKILL.md"
 skill, = rpc("/mcp", "skills/list", {})["skills"]
 assert skill["uri"] == uri and rpc("/mcp", "skills/get", {"uri":uri})["skill"] == skill
 resources = rpc("/mcp", "resources/list", {})["resources"]
-assert len(resources) == 6 and resources == skill["resources"]
+assert set(skill) == {"uri", "frontmatter", "resources"}
+assert skill["frontmatter"]["name"] == name and skill["frontmatter"]["description"]
+assert len(resources) == 6 and len(skill["resources"]) == 6
+assert {r["name"] for r in resources} == {
+    "SKILL.md", "references/version-diff.md", "references/visual-diff-checklist.md",
+    "scripts/diff_ledger.py", "figma-diff-review/SKILL.md", "figma-diff-review/checklist.py"
+}
+assert sum(r["size"] for r in resources) <= 16 * 1024 * 1024
 def guide(args):
     return rpc("/mcp","tools/call",dict(name="figma_get_skill_guide",arguments=args))["content"][0]["text"]
 assert name in guide({})
-for r in resources:
+for r, entry in zip(resources, skill["resources"]):
+    assert r["uri"] == uri.removesuffix("SKILL.md") + r["name"]
+    assert entry == {key:r[key] for key in ("uri","digest","size")}
     text = rpc("/mcp", "resources/read", {"uri":r["uri"]})["contents"][0]["text"]
     assert text and text == guide(dict(skill=name,file=r["name"]))
     assert len(text.encode()) == r["size"]
+    assert r["digest"] == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
     if r["name"].endswith(".py"):
         compile(text, r["name"], "exec")
 

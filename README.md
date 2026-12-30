@@ -28,6 +28,10 @@ The combined image includes [ok-figma-ui-fidelity-delivery](.agents/skills/ok-fi
 
 On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/ok-figma-ui-fidelity-delivery/SKILL.md`. The server returns text and never executes a client script.
 
+Each Skill manifest has `uri`, `frontmatter` (including `name` and `description`) and `resources`. Manifest entries contain only `uri`, `digest` and `size` in UTF-8 bytes. Use `resources/list` for display names and media types. Gateway clients should use the rewritten URIs returned during discovery.
+
+To run the gateway regression locally, use the gateway revision and Go toolchain pinned in the Skills CI job. After `npm ci && npm run build`, run `bash tests/gateway/run.sh /path/to/mcp-gateway` with port 18283 free. The test uses two catalog names for the local HTTP fixture, exercises aggregate discovery, and verifies the files in both namespaces. It needs no live Figma credentials.
+
 For tools-only clients, allow `figma_get_skill_guide` through the gateway and call it with `{}` for SKILL.md. The optional `skill` is `ok-figma-ui-fidelity-delivery`. Set `file` to one of the following relative names to read the same content.
 
 - `SKILL.md`
