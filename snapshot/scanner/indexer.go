@@ -268,6 +268,9 @@ func (s *docScanner) matchBaseSubtree(bp *NodeRec, curOff int64) bool {
 		return bytes.Equal(a, b)
 	}
 	avail := int64(j.end - j.pos)
+	if j.file == nil && L > avail {
+		return false
+	}
 	prefix := L
 	if prefix > avail {
 		prefix = avail
@@ -666,9 +669,6 @@ func (s *docScanner) scanPagesParallel(docPos uint32) ([]byte, uint16, error) {
 func (s *docScanner) scanNode(parent uint32, parentID []byte, depth int) ([]byte, uint16, error) {
 	if depth > 512 {
 		return nil, 0, errors.New("tree too deep")
-	}
-	if s.js.evictMmap && (s.count&1023) == 0 {
-		s.js.maybeEvictMmap()
 	}
 	if s.js.pos >= s.js.end || s.js.buf[s.js.pos] <= ' ' {
 		if err := s.js.skipWS(); err != nil {
@@ -1373,9 +1373,6 @@ func execIndex(p indexParams) (map[string]any, int, error) {
 		sc.hashLen = baseIdx.HashLen
 		sc.mode = 3
 		sc.baseIdx = baseIdx
-		if rm.data != nil && len(rm.data) > 48<<20 {
-			js.evictMmap = true
-		}
 		if bm != nil {
 			sc.baseFile = bm.f
 			sc.baseMmap = bm.data
@@ -1404,6 +1401,14 @@ func execIndex(p indexParams) (map[string]any, int, error) {
 		sc.kindMap = make(map[string]uint16, 32)
 		sc.namePool = make(map[string]strLoc, 1024)
 		sc.fullIdx = &BinaryIndex{HashLen: hashLen}
+		// Avoid repeated growth and copying of large streamed indexes.
+		if rm.data == nil {
+			if fi, err := rm.f.Stat(); err == nil && fi.Size() > maxMmapBytes {
+				hint := int(min(fi.Size()/640, 200000))
+				sc.fullIdx.Nodes = make([]NodeRec, 0, hint)
+				sc.fullIdx.Hashes = make([]byte, 0, hint*hashLen)
+			}
+		}
 		if len(rm.data) >= 2<<20 && runtime.GOMAXPROCS(0) >= 2 {
 			sc.parPages = true
 		}
@@ -1431,15 +1436,23 @@ func execIndex(p indexParams) (map[string]any, int, error) {
 	if sc.mode == 2 {
 		nodes := sc.fullIdx.Nodes
 		oldHashes := sc.fullIdx.Hashes
-		ordered := make([]NodeRec, len(nodes))
-		orderedHashes := make([]byte, len(nodes)*sc.hashLen)
+		// Completion order is postorder. Permute records and their paired
+		// hashes in place to avoid a second full index at peak memory.
+		var scratch [32]byte
 		for i := range nodes {
-			posIdx := int(nodes[i].Pos - 1)
-			ordered[posIdx] = nodes[i]
-			copy(orderedHashes[posIdx*sc.hashLen:(posIdx+1)*sc.hashLen], oldHashes[i*sc.hashLen:(i+1)*sc.hashLen])
+			for int(nodes[i].Pos) != i+1 {
+				j := int(nodes[i].Pos) - 1
+				if j < 0 || j >= len(nodes) || nodes[j].Pos == nodes[i].Pos {
+					return nil, 1, errors.New("invalid node position")
+				}
+				nodes[i], nodes[j] = nodes[j], nodes[i]
+				a := oldHashes[i*hashLen : (i+1)*hashLen]
+				b := oldHashes[j*hashLen : (j+1)*hashLen]
+				copy(scratch[:], a)
+				copy(a, b)
+				copy(b, scratch[:])
+			}
 		}
-		sc.fullIdx.Nodes = ordered
-		sc.fullIdx.Hashes = orderedHashes
 		sc.fullIdx.Version = meta["version"]
 		sc.fullIdx.LastModified = meta["lastModified"]
 		sc.fullIdx.BuildHT()

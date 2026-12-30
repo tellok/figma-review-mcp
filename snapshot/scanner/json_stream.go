@@ -18,8 +18,8 @@ type mmapFile struct {
 }
 
 const (
-	maxMmapBytes  = 128 << 20
-	mmapEvictStep = 8 << 20
+	// Both sides of a delta may be resident alongside the Go heap and Python.
+	maxMmapBytes = 48 << 20
 )
 
 func openMmap(path string) (*mmapFile, error) {
@@ -67,9 +67,6 @@ type jsonStream struct {
 	end     int
 	baseOff int64
 	eof     bool
-	// Optional periodic page eviction for large read-only file-backed mmaps.
-	evictMmap bool
-	evictPos  int
 	// Raw range flushing hooks during scanRawValue or streaming number hashing
 	rawMark int // -1 if not capturing raw slice
 	rawH    *nodeHasher
@@ -101,20 +98,6 @@ func newJSONSliceStream(data []byte, baseOff int64) *jsonStream {
 		rawMark:   -1,
 		decKeyBuf: make([]byte, 0, 64),
 		numBuf:    make([]byte, 0, 64),
-	}
-}
-
-// maybeEvictMmap releases already-scanned read-only mmap pages back to the OS
-// every mmapEvictStep bytes so scanning large formatted files stays within strict memory limits.
-func (j *jsonStream) maybeEvictMmap() {
-	if !j.evictMmap || j.pos-j.evictPos < mmapEvictStep {
-		return
-	}
-	// Keep 4 MiB trailing window hot for active parent frames; align down to 4 KiB page boundary.
-	upto := (j.pos - (4 << 20)) &^ 4095
-	if upto > j.evictPos {
-		_ = syscall.Madvise(j.buf[j.evictPos:upto], syscall.MADV_DONTNEED)
-		j.evictPos = upto
 	}
 }
 
