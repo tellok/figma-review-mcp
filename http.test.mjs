@@ -109,7 +109,7 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   assert.equal(primary.tools.length, 11);
   assert.ok(primary.tools.every(t => t.name !== "get_figma_data" && t.annotations.readOnlyHint));
   assert.deepEqual(legacy.tools.map(t => t.name), ["get_figma_data"]);
-  const skillName = "ok-figma-ui-fidelity-delivery";
+  const skillName = "figma-diff-review";
   const prefix = "skill://figma-review/" + skillName + "/";
   const uri = prefix + "SKILL.md";
   async function rpc(method, params = {}, path = "/mcp") {
@@ -137,13 +137,15 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   const guide = (args={}) => main.callTool({name:"figma_get_skill_guide", arguments:args});
   const {resources} = (await rpc("resources/list")).result;
   assert.deepEqual(manifest.resources, resources.map(({uri, digest, size}) => ({uri, digest, size})));
-  assert.equal(new Set(manifest.resources.map(r => r.uri)).size, 6);
-  assert.deepEqual(resources.map(r => r.name), ["SKILL.md", "references/version-diff.md",
-    "references/visual-diff-checklist.md", "scripts/diff_ledger.py",
-    "figma-diff-review/SKILL.md", "figma-diff-review/checklist.py"]);
+  assert.equal(new Set(manifest.resources.map(r => r.uri)).size, 2);
+  assert.deepEqual(resources.map(r => r.name), ["SKILL.md", "checklist.py"]);
+  const retired = "skill://figma-review/ok-figma-ui-fidelity-delivery/SKILL.md";
+  assert.equal((await rpc("skills/get", {uri:retired})).error.code, -32002);
+  await assert.rejects(main.readResource({uri:retired}), /Unknown skill resource/);
+  await assert.rejects(guide({file:"scripts/diff_ledger.py"}), /Invalid skill/);
   for (const r of resources) {
     const file = r.name;
-    const relative = file.startsWith("figma-diff-review/") ? file : skillName + "/" + file;
+    const relative = skillName + "/" + file;
     const expected = readFileSync(new URL("./.agents/skills/" + relative, import.meta.url), "utf8");
     assert.equal(r.uri, prefix + file);
     assert.equal(r.size, Buffer.byteLength(expected));

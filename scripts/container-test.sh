@@ -65,17 +65,19 @@ figma_read_nodes figma_download_snapshot figma_get_skill_guide
 """.split())
 tools = rpc("/mcp", "tools/list", {})["tools"]
 assert len(tools) == len(expected) and {t["name"] for t in tools} == expected
-name = "ok-figma-ui-fidelity-delivery"
+name = "figma-diff-review"
 uri = "skill://figma-review/" + name + "/SKILL.md"
 skill, = rpc("/mcp", "skills/list", {})["skills"]
 assert skill["uri"] == uri and rpc("/mcp", "skills/get", {"uri":uri})["skill"] == skill
 resources = rpc("/mcp", "resources/list", {})["resources"]
 assert set(skill) == {"uri", "frontmatter", "resources"}
 assert skill["frontmatter"]["name"] == name and skill["frontmatter"]["description"]
-assert len(resources) == 6 and len(skill["resources"]) == 6
-assert {r["name"] for r in resources} == {
-    "SKILL.md", "references/version-diff.md", "references/visual-diff-checklist.md",
-    "scripts/diff_ledger.py", "figma-diff-review/SKILL.md", "figma-diff-review/checklist.py"
+assert len(resources) == len(skill["resources"]) == 2
+assert {r["name"] for r in resources} == {"SKILL.md", "checklist.py"}
+from pathlib import Path
+root = Path("/app/.agents/skills")
+assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} == {
+    name + "/SKILL.md", name + "/checklist.py"
 }
 assert sum(r["size"] for r in resources) <= 16 * 1024 * 1024
 def guide(args):
