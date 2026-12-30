@@ -9,3 +9,4 @@ src/*
 !src/data.ts
 !src/compat/
 !src/compat/**
+!src/http.ts

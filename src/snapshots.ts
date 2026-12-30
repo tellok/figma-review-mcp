@@ -73,7 +73,7 @@ const strictSchemas = Object.fromEntries(
   Object.entries(definitions).map(([name, [, schema]]) => [name, schema.strict()]),
 );
 
-export const snapshotTools = process.env.SNAPSHOT_SOCKET
+export const snapshotTools = process.env.SNAPSHOT_SOCKET || process.env.MCP_TRANSPORT === "http"
   ? Object.entries(definitions).map(([name, [description]]) => ({
       name,
       description,
