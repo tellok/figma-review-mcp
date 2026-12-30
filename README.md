@@ -24,24 +24,20 @@ Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. T
 
 ## Bundled Figma Skill
 
-The combined image includes [ok-figma-ui-fidelity-delivery](.agents/skills/ok-figma-ui-fidelity-delivery/SKILL.md), two visual and version review references, a Python ledger, and the [review workflow](.agents/skills/figma-diff-review/SKILL.md) with its SQLite checklist. No external skill directory or additional container is required.
+The image bundles only [figma-diff-review](.agents/skills/figma-diff-review/SKILL.md) and its local SQLite checklist. Start with a module overview, scan compact rows, and fetch details for selected changes. Keep project-specific implementation and visual acceptance policies in your own workspace.
 
-On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/ok-figma-ui-fidelity-delivery/SKILL.md`. The server returns text and never executes a client script.
+On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/figma-diff-review/SKILL.md`. The server returns text and never executes a client script.
 
 Each Skill manifest has `uri`, `frontmatter` (including `name` and `description`) and `resources`. Manifest entries contain only `uri`, `digest` and `size` in UTF-8 bytes. Use `resources/list` for display names and media types. Gateway clients should use the rewritten URIs returned during discovery.
 
 To run the gateway regression locally, use the gateway revision and Go toolchain pinned in the Skills CI job. After `npm ci && npm run build`, run `bash tests/gateway/run.sh /path/to/mcp-gateway` with port 18283 free. The test uses two catalog names for the local HTTP fixture, exercises aggregate discovery, and verifies the files in both namespaces. It needs no live Figma credentials.
 
-For tools-only clients, allow `figma_get_skill_guide` through the gateway and call it with `{}` for SKILL.md. The optional `skill` is `ok-figma-ui-fidelity-delivery`. Set `file` to one of the following relative names to read the same content.
+For tools-only clients, allow `figma_get_skill_guide` through the gateway and call it with `{}` for SKILL.md. The optional `skill` is `figma-diff-review`. Set `file` to one of the following relative names to read the same content.
 
 - `SKILL.md`
-- `references/version-diff.md`
-- `references/visual-diff-checklist.md`
-- `scripts/diff_ledger.py`
-- `figma-diff-review/SKILL.md`
-- `figma-diff-review/checklist.py`
+- `checklist.py`
 
-Use the ledger or SQLite checklist locally in a private directory. The workflow can be read remotely without installing a local Skill. Clients that rely on local auto-discovery still need a local installation. The compatibility route exposes only get_figma_data.
+After upgrading, refresh discovery and replace cached Skill URIs and file paths. The old URI and nested file names are no longer served. The no-argument guide call still works. Run the optional checklist locally in a private directory. The workflow can be read remotely without installing a local Skill. Clients that rely on local auto-discovery still need a local installation. The compatibility route exposes only get_figma_data.
 
 ## get_figma_data
 

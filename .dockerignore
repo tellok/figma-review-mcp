@@ -24,9 +24,5 @@ snapshot/scanner/*
 !snapshot/scanner/*.go
 snapshot/scanner/*_test.go
 !src/skills.ts
-!.agents/skills/ok-figma-ui-fidelity-delivery/SKILL.md
-!.agents/skills/ok-figma-ui-fidelity-delivery/references/version-diff.md
-!.agents/skills/ok-figma-ui-fidelity-delivery/references/visual-diff-checklist.md
-!.agents/skills/ok-figma-ui-fidelity-delivery/scripts/diff_ledger.py
 !.agents/skills/figma-diff-review/SKILL.md
 !.agents/skills/figma-diff-review/checklist.py

@@ -74,7 +74,7 @@ func TestFigmaSkillDiscovery(t *testing.T) {
 		t.Fatalf("expected two separately namespaced skills: %v", err)
 	}
 	for _, skill := range entries {
-		if skill.Frontmatter.Name != "ok-figma-ui-fidelity-delivery" || len(skill.Resources) != 6 {
+		if skill.Frontmatter.Name != "figma-diff-review" || len(skill.Resources) != 2 {
 			t.Fatal("incomplete skill")
 		}
 		result, err := session.GatewaySkillsGet(ctx, &mcp.GatewaySkillsParams{URI: skill.URI})
