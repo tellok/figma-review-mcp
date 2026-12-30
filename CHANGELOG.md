@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.7.0
+
+### Minor Changes
+
+- 92cd660: Bundle only figma-diff-review and checklist.py. Refresh Skill discovery after upgrading. The previous Skill URI and file paths are retired. Calling figma_get_skill_guide without arguments still returns the current guide.
+
 ## 1.6.1
 
 ### Patch Changes
