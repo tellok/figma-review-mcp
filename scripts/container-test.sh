@@ -75,7 +75,8 @@ assert skill["frontmatter"]["name"] == name and skill["frontmatter"]["descriptio
 assert len(resources) == len(skill["resources"]) == 2
 assert {r["name"] for r in resources} == {"SKILL.md", "checklist.py"}
 from pathlib import Path
-root = Path("/app/.agents/skills")
+root = Path("/app/SKILLS")
+assert not Path("/app/.agents/skills").exists()
 assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} == {
     name + "/SKILL.md", name + "/checklist.py"
 }

@@ -146,7 +146,7 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   for (const r of resources) {
     const file = r.name;
     const relative = skillName + "/" + file;
-    const expected = readFileSync(new URL("./.agents/skills/" + relative, import.meta.url), "utf8");
+    const expected = readFileSync(new URL("./SKILLS/" + relative, import.meta.url), "utf8");
     assert.equal(r.uri, prefix + file);
     assert.equal(r.size, Buffer.byteLength(expected));
     assert.equal(r.digest, "sha256:" + createHash("sha256").update(expected).digest("hex"));

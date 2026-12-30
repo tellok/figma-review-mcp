@@ -24,7 +24,7 @@ Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. T
 
 ## Bundled Figma Skill
 
-The image bundles only [figma-diff-review](.agents/skills/figma-diff-review/SKILL.md) and its local SQLite checklist. Start with a module overview, scan compact rows, and fetch details for selected changes. Keep project-specific implementation and visual acceptance policies in your own workspace.
+The root-level `SKILLS/` directory contains the public Skills served by this MCP server. The image bundles only [figma-diff-review](SKILLS/figma-diff-review/SKILL.md) and its local SQLite checklist. Start with a module overview, scan compact rows, and fetch details for selected changes. Keep project-specific implementation and visual acceptance policies in your own workspace.
 
 On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/figma-diff-review/SKILL.md`. The server returns text and never executes a client script.
 
@@ -92,7 +92,7 @@ Example arguments for a synthetic comparison follow. Use a real file key and ver
 * **detail** requires 1–32 exact changed node IDs in `changeIds`. This selects rows within the original comparison. The independent `nodeIds` parameter changes the comparison scope. Results preserve first-requested order, deduplicate IDs and report missingChangeIds. Each row contains the original before/after summaries and modified field pairs in old/new order. Absent sides are null. The comparison stores previews and hashes for large values. Read pinned file nodes for raw values.
 * In all three views `totalChanges` is the comparison-wide change count within `scope`, and `coverage` counts old and new nodes examined. `total` counts groups, changes or matched IDs for the selected view. `returned` counts this page only. Use the returned `nextOffset` until null, keeping view and selection fixed. The default limit is 10 and maximum 50. A page may stop early to stay within approximately 48 KB. A single oversized row is shortened with `rowTruncated: true` so paging can advance. Use export to recover the original comparison row.
 
-A diff excludes unchanged triggers. The optional [repository review workflow](.agents/skills/figma-diff-review/SKILL.md) uses a private local checklist to resume imports, reconcile group counts and record checks of related screens and entry points across sessions.
+A diff excludes unchanged triggers. The optional [repository review workflow](SKILLS/figma-diff-review/SKILL.md) uses a private local checklist to resume imports, reconcile group counts and record checks of related screens and entry points across sessions.
 
 ## Benchmark
 
