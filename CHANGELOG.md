@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.3.3
+
+### Patch Changes
+
+- 0aa5cc2: Reduce large design indexing memory, reuse immutable checkpoints across edits and return structured retry guidance for transient design reads.
+
 ## 1.3.2
 
 ### Patch Changes
