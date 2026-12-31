@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.8.1
+
+### Patch Changes
+
+- 993219e: Fix get_figma_data failing on depth-limited auto layout frames when Figma omits their children. Preserve explicit alignment at the depth boundary.
+
 ## 1.8.0
 
 ### Minor Changes
