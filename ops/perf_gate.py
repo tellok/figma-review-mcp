@@ -693,20 +693,36 @@ class _BenchmarkSession:
                 engine.encode([engine.digest(b"perf-token"), "fk", False])
             )
             ns.mkdir()
-            os.symlink(d1, ns / "100")
-            os.symlink(d4, ns / "103")
-            job = engine.digest(
-                engine.encode([ns.name, ["fk", ["100", "103"], False, []]])
-            )
+            # Only the upstream fixture is synthetic. Exercise the production
+            # probe, revision selection and encoded cache on every RPC.
+            snapshots = [dict(info, geometry=False) for info in (info1, info4)]
+            revisions = {s["version"]: s["lastModified"] for s in snapshots}
+
+            def upstream(key, token, endpoint, params, limit):
+                version = params["version"]
+                return {"version": version, "lastModified": revisions[version]}
+
+            params = ["fk", ["100", "103"], False, []]
+            revised = hasattr(service, "_revision_path")
+            if revised:
+                params.append(list(revisions.values()))
+            for version, folder in (("100", d1), ("103", d4)):
+                dest = (service._revision_path(ns, version, revisions[version], False)
+                        if revised else ns / version)
+                dest.parent.mkdir(exist_ok=True)
+                os.symlink(folder, dest)
+            job = engine.digest(engine.encode([ns.name, params]))
             os.symlink(db14, ns / (job + ".db"))
             info_job = dict(
-                r14, state="ready", jobId=job, snapshots=[info1, info4], aggregate=agg14
+                r14, state="ready", jobId=job, snapshots=snapshots, aggregate=agg14
             )
             (ns / (job + ".json")).write_bytes(engine.encode(info_job))
             os.symlink(gz14, ns / (job + ".gz"))
 
             orig_root = service.ROOT
+            orig_upstream = getattr(service, "_upstream", None)
             service.ROOT = svc_root
+            service._upstream = upstream
             try:
                 args_rpc = {
                     "fileKey": "fk",
@@ -722,7 +738,9 @@ class _BenchmarkSession:
                         service.dispatch(n, a, t)
                     ),
                 )
-                dispatch_fn("figma_compare_result", args_rpc, "perf-token")
+                warm, _ = dispatch_fn("figma_compare_result", args_rpc, "perf-token")
+                if warm["state"] != "ready" or not warm["changes"]:
+                    raise AssertionError("Warm fixture did not serve a comparison")
                 timed(
                     "warm_rpc_100x_encoded",
                     lambda: [
@@ -730,12 +748,12 @@ class _BenchmarkSession:
                         for _ in range(100)
                     ],
                 )
+                node_res = _run_node_unix_socket_bench(
+                    service, svc_root, db14, scale_cfg, check_concurrency=not self.is_baseline
+                )
             finally:
                 service.ROOT = orig_root
-
-            node_res = _run_node_unix_socket_bench(
-                service, svc_root, db14, scale_cfg, check_concurrency=not self.is_baseline
-            )
+                service._upstream = orig_upstream
             if node_res is not None:
                 self.samples["node_rpc_100x"].append(node_res["node_rpc_100x"])
                 self.samples["node_concurrent_pagination_12"].append(
@@ -998,7 +1016,20 @@ class _PersistentWorkerClient:
                 self.proc.kill()
 
 
-def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
+def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False, relative_gate=False):
+    """Evaluate one benchmark result.
+
+    ``relative_gate`` (explicit opt-in, requires ``ab_base``) turns the absolute wall-clock
+    budget and the historical-speedup floor of every metric that is covered by a same-runner
+    A/B comparison into advisories: they are reported in the rows (``absOverBudget``) and in
+    ``diag['absoluteAdvisories']`` but no longer fail the gate. Metrics that cannot be compared
+    against the base (no positive same-run base median) keep enforcing the absolute limits;
+    metrics with ``abGate`` false are advisory too as long as a same-run base median exists, and RSS / disk ceilings, correctness digests and hardening checks are untouched.
+    The default (``relative_gate=False``) behaviour is unchanged.
+    """
+    if relative_gate and ab_base is None:
+        raise ValueError("relative_gate requires an ab_base result")
+    absolute_advisories = []
     failures = []
     ab_only_failures = []
     high_jitter_metrics = []
@@ -1030,7 +1061,7 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
             failures.append(
                 f"concurrent pagination failed: ok={cp['ok']}/{cp['total']}, fail={cp['fail']}, stitchedExactMatch={cp['stitchedExactMatch']}"
             )
-        max_fd_delta = int(ab_policy.get("maxFdDelta", 4))
+        max_fd_delta = int(scale_cfg.get("maxFdDelta", ab_policy.get("maxFdDelta", 4)))
         if cp["fdDelta"] > max_fd_delta:
             failures.append(
                 f"FD leak detected during concurrent pagination: delta={cp['fdDelta']} > {max_fd_delta}"
@@ -1060,18 +1091,18 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
     max_rss = scale_cfg["maxPeakRssMiB"]
     if result["peakRssMiB"] > max_rss:
         failures.append(
-            f"combined peak RSS {result['peakRssMiB']:.1f} MiB exceeds budget {max_rss:.1f} MiB"
+            f"combined peak RSS {result['peakRssMiB']} MiB exceeds budget {max_rss} MiB"
         )
     disk = result.get("disk", {})
     max_full_mib = scale_cfg.get("maxFullIndexMiB")
     if max_full_mib and disk.get("fullIndexMiB", 0) > max_full_mib:
         failures.append(
-            f"full index disk {disk['fullIndexMiB']:.2f} MiB exceeds budget {max_full_mib:.2f} MiB"
+            f"full index disk {disk['fullIndexMiB']} MiB exceeds budget {max_full_mib} MiB"
         )
     max_delta_kib = scale_cfg.get("maxDeltaIndexKiB")
     if max_delta_kib and disk.get("deltaIndexKiB", 0) > max_delta_kib:
         failures.append(
-            f"delta index disk {disk['deltaIndexKiB']:.1f} KiB exceeds budget {max_delta_kib:.1f} KiB"
+            f"delta index disk {disk['deltaIndexKiB']} KiB exceeds budget {max_delta_kib} KiB"
         )
 
     if ab_base is not None:
@@ -1110,18 +1141,29 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
         )
         ok = True
         abs_failed = False
+        abs_over = False
+        rel_covered = bool(
+            relative_gate
+            and ab_base.get("mediansMs", {}).get(metric, 0) > 0
+        )
         if measured > limit:
-            ok = False
-            abs_failed = True
-            failures.append(
-                f"{metric}: {measured:.2f} ms exceeds {'strict ' if strict else ''}budget {limit:.2f} ms"
-            )
+            abs_over = True
+            msg = f"{metric}: {measured} ms exceeds {'strict ' if strict else ''}budget {limit} ms"
+            if rel_covered:
+                absolute_advisories.append(msg)
+            else:
+                ok = False
+                abs_failed = True
+                failures.append(msg)
         if min_sp is not None and speedup_vs_ref < min_sp:
-            ok = False
-            abs_failed = True
-            failures.append(
-                f"{metric}: speedup {speedup_vs_ref:.1f}x is below minimum {min_sp:.1f}x vs historical baseline"
-            )
+            abs_over = True
+            msg = f"{metric}: speedup {speedup_vs_ref:.1f}x is below minimum {min_sp:.1f}x vs historical baseline"
+            if rel_covered:
+                absolute_advisories.append(msg)
+            else:
+                ok = False
+                abs_failed = True
+                failures.append(msg)
 
         if measured > 0 and st["iqr"] > 5.0 and (st["iqr"] / measured) > jitter_ratio_thr:
             high_jitter_metrics.append(metric)
@@ -1171,8 +1213,15 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
                         if not abs_failed:
                             ab_only_failures.append(metric)
 
+        row_extra = {}
+        if relative_gate:
+            row_extra = {
+                "absOverBudget": abs_over,
+                "absGateMode": "advisory" if rel_covered else "enforced",
+            }
         rows.append(
             {
+                **row_extra,
                 "metric": metric,
                 "ref3038Ms": ref_ms,
                 "abBaseMs": ab_base_ms,
@@ -1190,11 +1239,22 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False):
                 "status": "PASS" if ok else "FAIL",
             }
         )
-    return rows, failures, {"abOnlyFailures": ab_only_failures, "highJitter": high_jitter_metrics}
+    diag = {"abOnlyFailures": ab_only_failures, "highJitter": high_jitter_metrics}
+    if relative_gate:
+        diag["absoluteAdvisories"] = absolute_advisories
+    return rows, failures, diag
 
 
 def format_markdown(
-    scale, result, rows, failures, ab_base=None, ab_ref=None, schedule_info=None
+    scale,
+    result,
+    rows,
+    failures,
+    ab_base=None,
+    ab_ref=None,
+    schedule_info=None,
+    relative_gate=False,
+    advisories=None,
 ):
     disk = result.get("disk", {})
     cg = result.get("cgroup", {})
@@ -1220,6 +1280,12 @@ def format_markdown(
             if schedule_info.get("retestRounds", 0) > 0:
                 sched += f" (+{schedule_info['retestRounds']} re-test rounds due to {schedule_info.get('retestReason')})"
         lines.append(f"- **Same-Runner ABBA Base Commit**: `{ab_ref}`{sched}")
+    if relative_gate:
+        lines.append(
+            "- **Gate Mode**: `same-runner-relative` (explicit opt-in) — wall-time absolute budgets and "
+            "historical speedup floors are advisory for metrics with a same-run base; RSS/disk ceilings "
+            "and correctness checks still enforced"
+        )
     h = result.get("hardening", {})
     if "concurrentPagination" in h:
         cp = h["concurrentPagination"]
@@ -1265,8 +1331,11 @@ def format_markdown(
             bc_str = f"{r['abBaseCpuMs']:.2f} ms" if r["abBaseCpuMs"] is not None else "n/a"
             cc_str = f"{r['measuredCpuMs']:.2f} ms" if r["measuredCpuMs"] is not None else "n/a"
             dc_str = f"**{r['abCpuDeltaPct']:+.1f}%**" if r["abCpuDeltaPct"] is not None else "n/a"
+            budget = str(r["budgetMs"]).removesuffix(".0")
+            if r.get("absOverBudget") and r.get("absGateMode") == "advisory":
+                budget += " (abs exceeded, advisory)"
             lines.append(
-                f"| `{r['metric']}` | {b_str} | {r['measuredMs']:.2f} ms | {d_str} | {bc_str} | {cc_str} | {dc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {r['budgetMs']:.0f} ms | {r['status']} |"
+                f"| `{r['metric']}` | {b_str} | {r['measuredMs']:.2f} ms | {d_str} | {bc_str} | {cc_str} | {dc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {budget} ms | {r['status']} |"
             )
     else:
         lines.extend(
@@ -1277,10 +1346,16 @@ def format_markdown(
         )
         for r in rows:
             cc_str = f"{r['measuredCpuMs']:.2f} ms" if r["measuredCpuMs"] is not None else "n/a"
+            budget = str(r["budgetMs"]).removesuffix(".0")
             lines.append(
-                f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | {cc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {r['budgetMs']:.0f} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
+                f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | {cc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {budget} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
             )
     lines.append("")
+    if relative_gate and advisories:
+        lines.append("**ABSOLUTE BUDGET ADVISORIES (not failing in same-runner relative mode):**")
+        for a in advisories:
+            lines.append(f"- {a}")
+        lines.append("")
     if failures:
         lines.append("**GATE FAILED:**")
         for f in failures:
@@ -1311,6 +1386,8 @@ def write_csv(csv_path, rows):
         "speedupVsRef",
         "status",
     ]
+    if rows:
+        fieldnames += [k for k in ("absOverBudget", "absGateMode") if k in rows[0]]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
@@ -1369,6 +1446,15 @@ def main():
         help="Use tighter local/dedicated-host budgets.",
     )
     parser.add_argument(
+        "--relative-gate",
+        action="store_true",
+        help=(
+            "Same-runner relative gate (requires --ab-base): fail only on candidate-vs-base ABBA "
+            "regressions; absolute wall budgets and historical speedup floors become advisories "
+            "for metrics with a same-run base. Off by default (local, main and PR runs unchanged)."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -1392,6 +1478,8 @@ def main():
     parser.add_argument("--worker-stream", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gen-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.relative_gate and not args.ab_base:
+        parser.error("--relative-gate requires --ab-base")
 
     cfg = json.loads(args.budgets.read_text())
     scale_cfg = cfg["scales"][args.scale]
@@ -1490,7 +1578,12 @@ def main():
                     snap_base = base_worker.snapshot()
                     snap_cand = cand_worker.snapshot()
                     _, _, diag = evaluate_gate(
-                        cfg, scale_cfg, snap_cand, ab_base=snap_base, strict=args.strict
+                        cfg,
+                        scale_cfg,
+                        snap_cand,
+                        ab_base=snap_base,
+                        strict=args.strict,
+                        relative_gate=args.relative_gate,
                     )
                     if diag["abOnlyFailures"] or diag["highJitter"]:
                         retest_reason = (
@@ -1547,7 +1640,8 @@ def main():
             raise
 
     rows, failures, diag = evaluate_gate(
-        cfg, scale_cfg, result, ab_base=ab_base_res, strict=args.strict
+        cfg, scale_cfg, result, ab_base=ab_base_res, strict=args.strict,
+        relative_gate=args.relative_gate,
     )
     md = format_markdown(
         args.scale,
@@ -1557,6 +1651,8 @@ def main():
         ab_base=ab_base_res,
         ab_ref=ab_ref_resolved,
         schedule_info=schedule_info,
+        relative_gate=args.relative_gate,
+        advisories=diag.get("absoluteAdvisories"),
     )
     print(md)
 
@@ -1573,6 +1669,7 @@ def main():
                 {
                     "scale": args.scale,
                     "strict": args.strict,
+                    "gateMode": "same-runner-relative" if args.relative_gate else "absolute",
                     "abBaseRef": ab_ref_resolved,
                     "schedule": schedule_info,
                     "diagnostics": diag,

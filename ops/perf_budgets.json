@@ -31,138 +31,144 @@
         "aggregate_summary_json": "eec0296181ed8452de7c67960f7eb80d22b9a652da3bd6e60f80f00fcaeafb90"
       },
       "maxPeakRssMiB": 170.0,
-      "maxFullIndexMiB": 10.5,
-      "maxDeltaIndexKiB": 80.0,
+      "maxFullIndexMiB": 8.789,
+      "maxDeltaIndexKiB": 38.83,
+      "maxFdDelta": 0,
+      "absoluteBudgetSource": {
+        "runUrl": "https://github.com/tellok/figma-review-mcp/actions/runs/52961160577/attempts/1",
+        "candidateCommit": "a7c3b93b491b9603d53d144a6ec8f58a0cd660a7",
+        "formula": "min(previous absolute budget, candidate measurement × 1.10)"
+      },
       "metrics": {
         "full_index": {
           "baselineMs": 1128.52,
-          "maxMs": 850.0,
-          "strictMaxMs": 550.0,
+          "maxMs": 62.898,
+          "strictMaxMs": 62.898,
           "maxRegressionPct": 18.0
         },
         "sparse_delta_index": {
           "baselineMs": 1235.88,
-          "maxMs": 65.0,
-          "strictMaxMs": 35.0,
+          "maxMs": 4.653,
+          "strictMaxMs": 4.653,
           "minSpeedup": 19.0,
           "maxRegressionPct": 25.0
         },
         "structural_delta_index": {
           "baselineMs": 1764.22,
-          "maxMs": 80.0,
-          "strictMaxMs": 40.0,
+          "maxMs": 5.434,
+          "strictMaxMs": 5.434,
           "minSpeedup": 22.0,
           "maxRegressionPct": 25.0
         },
         "compare_sparse_shared": {
           "baselineMs": 79.95,
-          "maxMs": 20.0,
-          "strictMaxMs": 8.0,
+          "maxMs": 1.122,
+          "strictMaxMs": 1.122,
           "minSpeedup": 4.0,
           "maxRegressionPct": 25.0
         },
         "compare_structural_shared": {
           "baselineMs": 208.10,
-          "maxMs": 22.0,
-          "strictMaxMs": 10.0,
+          "maxMs": 1.067,
+          "strictMaxMs": 1.067,
           "minSpeedup": 9.0,
           "maxRegressionPct": 25.0
         },
         "compare_sparse_to_structural": {
           "baselineMs": 208.10,
-          "maxMs": 22.0,
-          "strictMaxMs": 10.0,
+          "maxMs": 1.089,
+          "strictMaxMs": 1.089,
           "minSpeedup": 9.0,
           "maxRegressionPct": 25.0
         },
         "compare_full_large_diff": {
           "baselineMs": 1416.79,
-          "maxMs": 200.0,
-          "strictMaxMs": 110.0,
+          "maxMs": 16.302,
+          "strictMaxMs": 16.302,
           "minSpeedup": 7.0,
           "maxRegressionPct": 20.0
         },
         "scoped_filter_from_pair": {
           "baselineMs": 44.03,
-          "maxMs": 25.0,
-          "strictMaxMs": 12.0,
+          "maxMs": 1.606,
+          "strictMaxMs": 1.606,
           "maxRegressionPct": 25.0
         },
         "aggregate_report_gz": {
           "baselineMs": 172.78,
-          "maxMs": 85.0,
-          "strictMaxMs": 45.0,
+          "maxMs": 7.777,
+          "strictMaxMs": 7.777,
           "minSpeedup": 2.0,
           "maxRegressionPct": 20.0
         },
         "warm_rpc_100x_encoded": {
           "baselineMs": 208.24,
-          "maxMs": 20.0,
-          "strictMaxMs": 10.0,
+          "maxMs": 2.596,
+          "strictMaxMs": 2.596,
           "minSpeedup": 10.0,
           "maxRegressionPct": 30.0
         },
         "node_rpc_100x": {
           "baselineMs": 813.24,
-          "maxMs": 320.0,
-          "strictMaxMs": 220.0,
+          "maxMs": 44.561,
+          "strictMaxMs": 44.561,
           "maxRegressionPct": 25.0
         },
         "node_concurrent_pagination_12": {
           "baselineMs": 250.0,
-          "maxMs": 250.0,
-          "strictMaxMs": 150.0,
+          "maxMs": 15.851,
+          "strictMaxMs": 15.851,
           "abGate": false
         },
         "format_spaced_index": {
           "baselineMs": 553.0,
-          "maxMs": 500.0,
-          "strictMaxMs": 380.0,
+          "maxMs": 63.382,
+          "strictMaxMs": 63.382,
           "maxRegressionPct": 15.0
         },
         "format_indented_index": {
           "baselineMs": 700.0,
-          "maxMs": 650.0,
-          "strictMaxMs": 480.0,
+          "maxMs": 88.077,
+          "strictMaxMs": 88.077,
           "abGate": false
         },
         "format_reordered_index": {
           "baselineMs": 600.0,
-          "maxMs": 550.0,
-          "strictMaxMs": 420.0,
+          "maxMs": 54.758,
+          "strictMaxMs": 54.758,
           "abGate": false
         },
         "legacy_cache_upgrade": {
           "baselineMs": 1126.0,
-          "maxMs": 900.0,
-          "strictMaxMs": 600.0,
+          "maxMs": 64.79,
+          "strictMaxMs": 64.79,
           "abGate": false
         },
         "post_upgrade_delta_index": {
           "baselineMs": 1126.0,
-          "maxMs": 65.0,
-          "strictMaxMs": 35.0,
+          "maxMs": 4.114,
+          "strictMaxMs": 4.114,
           "abGate": false
         },
         "incremental_pipeline_ms": {
           "baselineMs": 4201.60,
-          "maxMs": 200.0,
-          "strictMaxMs": 100.0,
+          "maxMs": 15.664,
+          "strictMaxMs": 15.664,
           "minSpeedup": 20.0,
           "strictMinSpeedup": 40.0,
           "maxRegressionPct": 20.0
         },
         "cold_large_to_export_ms": {
           "baselineMs": 4273.43,
-          "maxMs": 1700.0,
-          "strictMaxMs": 1100.0,
+          "maxMs": 147.411,
+          "strictMaxMs": 147.411,
           "minSpeedup": 2.5,
           "maxRegressionPct": 18.0
         },
         "existing_base_small_edit_ms": {
           "baselineMs": 1334.48,
-          "maxMs": 80.0,
-          "strictMaxMs": 40.0,
+          "maxMs": 5.808,
+          "strictMaxMs": 5.808,
           "minSpeedup": 16.0,
           "maxRegressionPct": 22.0
         }

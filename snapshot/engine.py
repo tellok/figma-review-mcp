@@ -1634,7 +1634,7 @@ def snapshot(root, key, version, token, paths, progress, expected_modified=None,
         try:
             info = build_index(tmp, version, checkpoint)
         except ValueError as exc:
-            if latest and "wrong version or incomplete file" in str(exc):
+            if expected_modified is not None and "wrong version or incomplete file" in str(exc):
                 raise RevisionMismatch from exc
             raise
         # The scanner reads the actual file envelope. Reject a racing save

@@ -20,6 +20,1362 @@ def node(i, *children, text=""):
     }
 
 
+STAMP = "2026-01-01T00:00:00Z"
+EDIT = "2026-01-01T00:24:04Z"
+
+
+def fixture_head(key, token, endpoint, params, limit):
+    return dict(version=params["version"], lastModified=STAMP)
+
+
+def fixture_pair(root, key, versions=("1", "2")):
+    # Older tests hand-build result files and indexes. Give these the same
+    # revision identity as the synthetic shallow endpoint.
+    snapshots = []
+    for v in versions:
+        path = root / v / "info.json"
+        info = json.loads(path.read_bytes()) if path.exists() else {}
+        info.update(version=v, lastModified=STAMP, geometry=False)
+        path.write_bytes(engine.encode(info))
+        snapshots.append(info)
+    return service._job_hash(root.name, key, versions, False, (), (STAMP, STAMP)), snapshots
+
+
+class RevisionTests(unittest.TestCase):
+    def setUp(self):
+        import queue
+
+        class Jobs(queue.Queue):
+            def get(self, timeout):
+                if self.empty():
+                    raise StopIteration
+                return super().get(timeout=timeout)
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stamps = {"1": STAMP, "2": STAMP}
+        self.pair = dict(fileKey="demo", fromVersion="1", toVersion="2")
+        self.downloaded = []
+        self.probes = []
+        self.enterContext(patch.multiple(service, ROOT=self.root, pending=Jobs(8),
+                                         jobs={}, tickets={}, _page_sessions=service._BoundedLRU(128),
+                                         scheduler=None, _upstream=self.head))
+        self.enterContext(patch.object(engine, "download", self.download))
+
+    def head(self, key, token, endpoint, params, limit):
+        self.assertEqual(params["depth"], 1)
+        v = params["version"]
+        self.probes.append((key, token, v, params.get("geometry")))
+        return dict(version=v, lastModified=self.stamps[v])
+
+    def download(self, path, key, version, token, paths):
+        self.downloaded.append((key, token, version, paths))
+        old = version == "2" and self.stamps["2"] == STAMP
+        # 93 changed leaves and their parent, plus 24 removed and 48 added.
+        common = [node(i, text="stale" if old else "") for i in range(10, 103)]
+        extra = range(200, 248) if old else range(103, 127)
+        page = node(1, *common, *(node(i) for i in extra))
+        if version == "2" and not old:
+            page["name"] = "renamed"
+        if version == "1" and self.stamps["1"] == EDIT:
+            page["name"] = "renamed"
+        raw = engine.encode(dict(version=version, lastModified=self.stamps[version],
+                                 document=node(0, page)))
+        path.write_bytes(raw)
+        return engine.digest(raw)
+
+    def drain(self):
+        with self.assertRaises(StopIteration):
+            service.worker()
+        self.assertEqual(service.jobs, {})
+
+    def call(self, start=False, token="fixture", **opts):
+        name = "figma_compare_versions" if start else "figma_compare_result"
+        result, body = service._dispatch_encoded(name, dict(self.pair, **opts), token)
+        self.assertEqual(result, json.loads(body))
+        return result
+
+    def ready(self, **opts):
+        result = self.call(True, **opts)
+        for _ in range(2):
+            if result["state"] == "queued":
+                self.drain()
+                result = self.call(**opts)
+        self.assertEqual(result["state"], "ready")
+        return result
+
+    def restart(self):
+        for cache in (service._resp_cache, service._json_cache, service._page_cache,
+                      service._heads, service._design_bases, service._dep_cache, service._page_sessions):
+            cache.clear()
+        service._legacy_pair.cache_clear()
+        service.jobs.clear()
+
+    def test_cached_and_restarted(self):
+        before = self.ready()
+        self.assertEqual([before[k] for k in ("added", "removed", "modified")], [48, 24, 94])
+        self.assertEqual(self.call()["jobId"], before["jobId"])
+        self.restart()
+        self.stamps["2"] = EDIT
+        after = self.ready()
+        self.assertEqual([after[k] for k in ("added", "removed", "modified")], [0, 0, 1])
+        self.assertEqual(after["changes"][0]["id"], "1")
+        self.assertNotEqual(before["jobId"], after["jobId"])
+        self.assertEqual(self.ready()["jobId"], after["jobId"])
+        self.stamps["1"] = EDIT
+        self.assertEqual(self.ready()["total"], 0)
+        self.assertEqual([d[2] for d in self.downloaded], ["1", "2", "2", "1"])
+
+    def test_only_old_snapshots(self):
+        self.ready()
+        for group in list(service.cache_groups()):
+            if group[0].is_file():
+                service.remove_group(group)
+        self.restart()
+        self.stamps["2"] = EDIT
+        self.assertEqual(self.ready(nodeIds=["1"])["total"], 1)
+        self.assertEqual([d[2] for d in self.downloaded], ["1", "2", "2"])
+
+    def snapshot(self, name, **args):
+        return service.dispatch("figma_" + name, dict(fileKey="demo", version="2", **args), "fixture")
+
+    def test_views_snapshot_reads_and_tickets(self):
+        import base64
+
+        def ticket_bytes(ticket):
+            result = bytearray()
+            while True:
+                part = service.dispatch("figma_download_snapshot",
+                                        dict(ticket=ticket["ticket"], offset=len(result)), "fixture")
+                result.extend(base64.b64decode(part["base64"]))
+                if part["eof"]:
+                    self.assertEqual(engine.digest(result), ticket["sha256"])
+                    return bytes(result)
+
+        old = self.ready(limit=1)
+        self.assertEqual(self.call(offset=1, limit=1)["offset"], 1)
+        self.assertEqual(self.call(offset=1, jobId=old["jobId"], limit=1)["offset"], 1)
+        self.assertEqual(self.ready(view="overview")["totalChanges"], 166)
+        self.assertEqual(self.ready(view="summary")["total"], 166)
+        old_export = self.ready(view="export")
+        old_snapshot = self.snapshot("download_snapshot")
+        self.assertEqual(self.snapshot("read_nodes", nodeIds=["10"])["nodes"]["10"]["characters"], "stale")
+        self.assertEqual(self.ready(nodeIds=["1"])["total"], 166)
+        self.assertEqual(len(self.downloaded), 2)
+        self.stamps["2"] = EDIT
+        for name, args in (("read_nodes", dict(nodeIds=["1"])), ("get_snapshot_info", {}),
+                           ("download_snapshot", {})):
+            self.assertEqual(self.snapshot(name, **args)["state"], "not_found")
+        self.assertEqual(self.call()["state"], "not_found")
+        self.assertEqual(self.call(nodeIds=["1"])["state"], "not_found")
+        new = self.ready(nodeIds=["1"])
+        self.assertFalse(new["pairCacheHit"])
+        self.assertEqual(new["total"], 1)
+        full = self.call()
+        self.assertEqual(full["total"], 1)
+        self.assertEqual(self.snapshot("get_snapshot_info")["lastModified"], EDIT)
+        self.assertEqual(self.snapshot("read_nodes", nodeIds=["1"])["nodes"]["1"]["name"], "renamed")
+        self.assertEqual(self.snapshot("prepare_snapshot")["state"], "queued")
+        self.drain()
+        self.assertEqual(self.snapshot("prepare_snapshot")["snapshots"][0]["lastModified"], EDIT)
+        for view, options in (("overview", {}), ("compact", {}), ("detail", dict(changeIds=["1"]))):
+            result = self.ready(view=view, **options)
+            self.assertEqual(result["totalChanges"], 1)
+            self.assertEqual(result["snapshots"][1]["lastModified"], EDIT)
+        self.assertEqual(self.ready(view="summary")["total"], 1)
+        new_export = self.ready(view="export")
+        self.assertEqual(new_export["rows"], 1)
+        self.assertNotEqual(ticket_bytes(old_export), ticket_bytes(new_export))
+        self.assertEqual(json.loads(ticket_bytes(old_snapshot))["lastModified"], STAMP)
+        self.assertEqual(json.loads(ticket_bytes(self.snapshot("download_snapshot")))["lastModified"], EDIT)
+        self.assertEqual(len(self.downloaded), 3)
+        before = len(self.probes)
+        for start in (False, True):
+            for view in ("page", "compact", "overview"):
+                page = self.call(start, jobId=old["jobId"], offset=1, view=view)
+                self.assertEqual(page["snapshots"][1]["lastModified"], STAMP)
+                self.assertEqual(page["total"], 166)
+                self.assertEqual(page["jobId"], old["jobId"])
+        self.assertEqual(len(self.probes), before)
+        for start in (False, True):
+            for view in ("page", "compact", "overview", "summary", "export", "detail"):
+                options = dict(changeIds=["1"]) if view == "detail" else {}
+                self.assertEqual(self.call(start, jobId=old["jobId"], view=view, **options)["error"],
+                                 "comparison_revision_mismatch")
+        self.assertEqual(len(self.probes), before + 24)
+        self.restart()
+        self.assertEqual(self.call(offset=1, jobId=full["jobId"])["error"], "comparison_revision_mismatch")
+        self.assertEqual(self.call()["jobId"], full["jobId"])
+        for start in (False, True):
+            for view in ("page", "compact", "overview", "summary", "export"):
+                self.assertEqual(self.call(start, jobId=old["jobId"], offset=1, view=view)["error"],
+                                 "comparison_revision_mismatch")
+                self.assertEqual(self.call(start, offset=1, view=view)["error"], "pin_job_id_for_pagination")
+            self.assertEqual(self.call(start, jobId=full["jobId"], offset=1)["changes"], [])
+            for opts in (dict(nodeIds=["1"]), dict(paths=True), dict(token="other"), dict(fileKey="other")):
+                self.assertEqual(self.call(start, jobId=full["jobId"], **opts)["error"],
+                                 "comparison_revision_mismatch")
+        self.assertEqual(self.call(jobId=full["jobId"], offset=0)["total"], 1)
+        self.assertEqual(self.call(offset=1)["error"], "pin_job_id_for_pagination")
+
+    def rejected(self, job, **opts):
+        result = self.call(jobId=job, offset=1, **opts)
+        self.assertEqual(result["error"], "comparison_revision_mismatch")
+        self.assertFalse(result["complete"])
+        self.assertIn("offset 0 without jobId", result["hint"])
+        self.assertNotIn("changes", result)
+        self.assertNotIn("groups", result)
+
+    def test_frozen_scope_order_and_grouping(self):
+        scope = ["10", "12", "11"]
+        views = [dict(view="page"), dict(view="compact", groupBy="module"),
+                 dict(view="overview", groupBy="frame")]
+        first = [self.ready(nodeIds=scope, limit=1, **view) for view in views]
+        expected = [self.call(nodeIds=scope, limit=50, **view) for view in views]
+        job = first[0]["jobId"]
+        self.stamps["1"] = self.stamps["2"] = EDIT
+        self.assertEqual(self.ready(nodeIds=scope)["total"], 0)
+        before = len(self.probes), len(self.downloaded)
+        for start in (True, False):
+            for view, initial, whole in zip(views, first, expected):
+                field = "groups" if view["view"] == "overview" else "changes"
+                rows = list(initial[field])
+                self.assertEqual(initial["nextOffset"], 1)
+                for offset in (1, 2):
+                    page = self.call(start, nodeIds=["11", "10", "11", "12"], jobId=job,
+                                     offset=offset, limit=1, **view)
+                    self.assertEqual(page["jobId"], job)
+                    self.assertEqual([m["lastModified"] for m in page["snapshots"]], [STAMP, STAMP])
+                    rows.extend(page[field])
+                self.assertIsNone(page["nextOffset"])
+                self.assertEqual(rows, whole[field])
+                self.assertEqual({r["id"] for r in rows}, set(scope))
+        self.assertEqual(before, (len(self.probes), len(self.downloaded)))
+        self.assertTrue(service.pending.empty())
+
+    def test_frozen_authorization_and_expiry(self):
+        import time
+
+        job = self.ready()["jobId"]
+        before = len(self.probes)
+        for opts in (dict(paths=True), dict(nodeIds=["1"]), dict(token="other"), dict(fileKey="other"),
+                     dict(fromVersion="2", toVersion="1"), dict(toVersion="3")):
+            self.rejected(job, **opts)
+        for bad in (None, [], "../" + job, "f" * 64):
+            self.rejected(bad)
+        status = next(self.root.glob("*/" + job + ".json"))
+        stamp = status.stat().st_mtime_ns
+        now = time.monotonic()
+        with patch.object(service.time, "monotonic", return_value=now + 899), \
+                patch.object(service.time, "time", return_value=time.time() + 899):
+            self.assertEqual(self.call(jobId=job, offset=1)["jobId"], job)
+            self.assertEqual(status.stat().st_mtime_ns, stamp)
+        with patch.object(service.time, "monotonic", return_value=now + 900):
+            self.rejected(job)
+        self.assertEqual(len(self.probes), before)
+        self.rejected(job)
+        self.assertEqual(self.call()["jobId"], job)
+        with patch.object(service.time, "time", return_value=time.time() + 901):
+            self.rejected(job)
+        self.rejected(job)
+        self.assertEqual(self.call()["jobId"], job)
+        import os
+        os.utime(status, (1, 1))
+        self.rejected(job)
+        self.assertEqual(status.stat().st_mtime, 1)
+        self.assertTrue(service.pending.empty())
+
+    def test_frozen_corruption_and_reclaim_bypass_no_cache(self):
+        import os
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        job = self.ready(view="overview")["jobId"]
+        status = next(self.root.glob("*/" + job + ".json"))
+        before = len(self.probes)
+        self.assertEqual(self.call(jobId=job, offset=1)["jobId"], job)
+        status.with_suffix(".quick2").unlink()
+        self.rejected(job, view="overview")
+        self.rejected(job, view="compact", groupBy="frame")
+        raw = status.read_bytes()
+        stamp = status.stat().st_mtime_ns
+        for corrupt in (raw.replace(STAMP.encode(), EDIT.encode()), b"{",
+                        engine.encode(dict(json.loads(raw), complete=False)),
+                        engine.encode(dict(json.loads(raw), scope=["1"])),
+                        engine.encode(dict(json.loads(raw), state="failed")),
+                        engine.encode(dict(json.loads(raw), jobId="f"*64))):
+            self.assertNotEqual(raw, corrupt)
+            status.write_bytes(corrupt)
+            os.utime(status, ns=(stamp, stamp))
+            self.rejected(job)
+        status.write_bytes(raw)
+        db = status.with_suffix(".db")
+        self.assertEqual(self.call(jobId=job, offset=1)["jobId"], job)
+        db.write_bytes(b"broken")
+        self.rejected(job)
+        started = threading.Event()
+
+        def waiting():
+            started.set()
+            self.rejected(job)
+
+        with ThreadPoolExecutor(1) as pool:
+            with service.lock:
+                task = pool.submit(waiting)
+                self.assertTrue(started.wait(2))
+                service.remove_group([status, db])
+            task.result(timeout=3)
+        self.assertFalse(status.exists())
+        self.assertEqual(len(self.probes), before)
+        self.assertTrue(service.pending.empty())
+
+    def test_frozen_revoke_and_late_first_page(self):
+        import threading
+        import urllib.error
+        from concurrent.futures import ThreadPoolExecutor
+
+        job = self.ready()["jobId"]
+        other = self.ready(fileKey="other")["jobId"]
+        independent = self.ready(token="other")["jobId"]
+        self.assertTrue(self.call(jobId=job, offset=1)["changes"])
+        probe = service._probe_versions
+        checked, resume = threading.Event(), threading.Event()
+
+        def late(*args):
+            result = probe(*args)
+            checked.set()
+            self.assertTrue(resume.wait(3))
+            return result
+
+        with ThreadPoolExecutor(1) as pool:
+            with patch.object(service, "_probe_versions", late):
+                pending = pool.submit(self.call)
+                self.assertTrue(checked.wait(2))
+            with patch.object(service, "_upstream", side_effect=urllib.error.HTTPError("", 403, "", {}, None)):
+                self.assertEqual(self.snapshot("get_snapshot_info")["status"], 403)
+                self.rejected(job)
+            resume.set()
+            self.assertEqual(pending.result(timeout=3)["error"], "comparison_revision_mismatch")
+        self.rejected(job)
+        self.assertTrue(self.call(fileKey="other", jobId=other, offset=1)["changes"])
+        self.assertEqual(self.call()["jobId"], job)
+        self.assertTrue(self.call(jobId=job, offset=1)["changes"])
+        service.dispatch("activity", dict(fileKey="demo", accessDenied=401), "fixture")
+        self.rejected(job)
+        self.rejected(other, fileKey="other")
+        self.assertTrue(self.call(token="other", jobId=independent, offset=1)["changes"])
+
+    def test_frozen_prewarm_denial(self):
+        import prewarm
+        import urllib.error
+
+        job = self.ready()["jobId"]
+        geometry = self.ready(paths=True)["jobId"]
+        other = self.ready(fileKey="other")["jobId"]
+        independent = self.ready(token="other")["jobId"]
+        for code in (403, 401):
+            timer = service.Scheduler(on_denied=service._history_denied)
+            timer.record("fixture", "demo", True)
+            timer.record("fixture", "demo", False)
+            error = urllib.error.HTTPError("", code, "", {}, None)
+            with patch.object(prewarm, "latest", side_effect=error) as latest:
+                timer.tick(lambda *_: self.fail("cannot enqueue denied work"))
+                self.assertEqual(latest.call_count, 1)
+                self.assertFalse(timer.revisions)
+            self.rejected(job)
+            self.rejected(geometry, paths=True)
+            if code == 403:
+                self.assertTrue(self.call(jobId=other, offset=1, fileKey="other")["changes"])
+            else:
+                self.rejected(other, fileKey="other")
+            self.assertTrue(self.call(jobId=independent, offset=1, token="other")["changes"])
+            self.assertEqual(self.call()["jobId"], job)
+            self.assertEqual(self.call(paths=True)["jobId"], geometry)
+            self.assertTrue(self.call(jobId=job, offset=1)["changes"])
+
+    def test_frozen_late_probe_and_download_denial(self):
+        import threading
+        import urllib.error
+        from concurrent.futures import ThreadPoolExecutor
+
+        job = self.ready()["jobId"]
+        entered, release = threading.Event(), threading.Event()
+
+        def late(*args):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return self.head(*args)
+
+        with patch.object(service, "_upstream", late), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.call)
+            self.assertTrue(entered.wait(2))
+            service.dispatch("activity", dict(fileKey="demo", accessDenied=403), "fixture")
+            release.set()
+            self.assertEqual(pending.result(timeout=3)["status"], 403)
+        self.rejected(job)
+        self.assertEqual(self.call()["jobId"], job)
+        self.stamps["2"] = EDIT
+        with patch.object(engine, "download", side_effect=urllib.error.HTTPError("", 403, "", {}, None)):
+            self.assertEqual(self.call(True)["state"], "queued")
+            with self.assertRaises(StopIteration):
+                service.worker()
+            self.assertEqual(self.call()["status"], 403)
+        self.rejected(job)
+
+    def test_failed_probe_download_and_recovery(self):
+        import urllib.error
+
+        self.ready()
+        timer = service.Scheduler()
+        with patch.object(service, "scheduler", timer):
+            for code in (403, 429):
+                def denied(key, token, endpoint, params, limit):
+                    if params["version"] == "2":
+                        raise urllib.error.HTTPError("", code, "", {"Retry-After": "17"}, None)
+                    return self.head(key, token, endpoint, params, limit)
+
+                with patch.object(service, "_upstream", denied):
+                    for result in (self.call(), self.call(True), self.snapshot("download_snapshot")):
+                        self.assertEqual(result["status"], code)
+                        self.assertFalse(result["complete"])
+                        self.assertNotIn("changes", result)
+                        self.assertNotIn("ticket", result)
+            self.assertEqual(result["retryAfter"], 17)
+            self.assertIn("fixture", timer.after)
+        for head in (dict(version="9", lastModified=STAMP), dict(version="1"),
+                     dict(version="1", lastModified="invalid")):
+            with patch.object(service, "_upstream", return_value=head):
+                self.assertEqual(self.call()["state"], "error")
+        self.assertEqual(len(self.downloaded), 2)
+        self.stamps["2"] = EDIT
+        with patch.object(engine, "download", side_effect=lambda path, *a: path.write_bytes(
+                engine.encode(dict(version="2", lastModified=STAMP, document=node(0))))):
+            self.assertEqual(self.call(True)["state"], "queued")
+            with self.assertRaises(StopIteration):
+                service.worker()
+            self.assertEqual(self.call()["error"], "RevisionMismatch")
+            self.assertTrue(self.call()["retryable"])
+            self.assertFalse(list(self.root.glob("*/*.partial")))
+            self.assertEqual(self.snapshot("get_snapshot_info")["state"], "not_found")
+        self.assertEqual(self.ready()["total"], 1)
+        self.assertEqual(len(self.downloaded), 3)
+
+    def test_concurrent_requests_and_late_completion(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(path, key, version, token, paths):
+            sha = self.download(path, key, version, token, paths)
+            if version == "2" and not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return sha
+
+        with (patch.object(engine, "download", slow), ThreadPoolExecutor(max_workers=8) as pool):
+            calls = [pool.submit(self.call, True) for _ in range(8)]
+            old_jobs = {f.result()["jobId"] for f in calls}
+            self.assertEqual(len(old_jobs), 1)
+            self.assertEqual(service.pending.qsize(), 1)
+            work = pool.submit(self.drain)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.stamps["2"] = EDIT
+                self.assertEqual(self.call()["state"], "not_found")
+                new = self.call(True)
+                self.assertNotIn(new["jobId"], old_jobs)
+                self.assertEqual(self.call(True)["jobId"], new["jobId"])
+            finally:
+                release.set()
+            work.result()
+        self.assertEqual(self.call()["total"], 1)
+        self.assertEqual([d[2] for d in self.downloaded], ["1", "2", "2"])
+        for opts in (dict(paths=True), dict(token="other"), dict(fileKey="other")):
+            self.assertEqual(self.call(**opts)["state"], "not_found")
+            self.assertEqual(self.ready(**opts)["total"], 1)
+        self.assertEqual(len(self.downloaded), 9)
+
+    def test_prewarm_rechecks_both_sides_and_scopes(self):
+        import prewarm
+
+        history = [dict(id=v, created_at=f"2026-01-01T00:00:0{v}Z") for v in ("2", "1")]
+        timer = prewarm.Scheduler()
+        timer.record("fixture", "demo", False, ["1"])
+        with (patch.object(service, "scheduler", timer),
+              patch.object(prewarm, "latest", return_value=history)):
+            for v, expected, downloads in ((None, 166, 2), (None, 166, 2), ("2", 1, 3), ("1", 0, 4)):
+                if v:
+                    self.stamps[v] = EDIT
+                self.probes.clear()
+                timer.tick(service.warm_submit, resolve=service.active_pages)
+                self.assertEqual([p[2] for p in self.probes], ["1", "2"])
+                if not v and self.downloaded:
+                    self.assertTrue(service.pending.empty())
+                self.drain()
+                self.assertEqual(len(self.downloaded), downloads)
+                self.assertEqual(self.call()["total"], expected)
+                self.assertEqual(self.call(nodeIds=["1"])["total"], expected)
+                self.assertLessEqual(timer.calls, prewarm.MAX_CALLS)
+
+    def test_pair_probe_sharing_and_mode_isolation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        args = dict(fileKey="demo", version="2")
+
+        def blocked(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return self.head(*args)
+
+        with (patch.object(service, "_upstream", blocked),
+              ThreadPoolExecutor(max_workers=3) as pool):
+            try:
+                requests = [service._cache_fetch("design_head", args, "fixture", pool=pool)
+                            for _ in range(8)]
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(all(r is requests[0] for r in requests))
+            finally:
+                release.set()
+            self.assertEqual(requests[0].result()["lastModified"], STAMP)
+        self.assertEqual(len(self.probes), 1)
+        self.probes.clear()
+        self.assertEqual(self.call(fromVersion="2")["state"], "not_found")
+        self.assertEqual(len(self.probes), 1)
+        self.assertEqual(self.call(paths=True)["state"], "not_found")
+        self.assertEqual([p[3] for p in self.probes], [None, "paths", "paths"])
+        self.ready()
+        for latest, expected in ((True, "not_found"), (False, "ready")):
+            result = service.dispatch("design_tree", dict(args, lastModified=STAMP, latest=latest, depth=1),
+                                      "fixture")
+            self.assertEqual(result["state"], expected)
+
+    def test_prewarm_budget_rotates_and_backs_off(self):
+        import prewarm
+        import urllib.error
+
+        timer = prewarm.Scheduler()
+        history = [dict(id=v, created_at=f"2026-01-01T00:00:0{v}Z") for v in ("2", "1")]
+        for key in ("a", "b", "c", "d"):
+            timer.record("fixture", key, False)
+        with (patch.object(service, "scheduler", timer),
+              patch.object(prewarm, "latest", return_value=history) as latest):
+            for _ in range(4):
+                timer.tick(service.warm_submit, resolve=service.active_pages)
+                self.drain()
+                self.assertEqual(timer.calls, prewarm.MAX_CALLS)
+            self.assertEqual(sorted(d[0] for d in self.downloaded), list("aabbccdd"))
+            with patch.object(service, "_upstream", side_effect=urllib.error.HTTPError(
+                    "", 429, "", {"Retry-After": "17"}, None)):
+                timer.tick(service.warm_submit, resolve=service.active_pages)
+                self.assertIn("fixture", timer.after)
+                self.assertTrue(service.pending.empty())
+                latest.reset_mock()
+                timer.tick(service.warm_submit)
+                latest.assert_not_called()
+
+    def test_prewarm_wide_files_finish_within_four_windows(self):
+        import prewarm
+
+        history = [dict(id=v, created_at=f"2026-01-01T00:00:0{v}Z") for v in ("2", "1")]
+
+        def wide(key, token, endpoint, params, limit):
+            version = params["version"]
+            if endpoint == "/nodes":
+                self.assertEqual(params["ids"], "0:1")
+                self.assertIn(version, overflow)
+                fallbacks.add((key, version))
+            elif version in overflow:
+                raise OverflowError
+            return self.head(key, token, endpoint, params, limit)
+
+        for prefix, ids, overflow in (("a", [], {"1"}), ("b", [], {"1", "2"}),
+                                      ("c", ["1"], {"2"}), ("d", ["1"], {"1", "2"})):
+            with self.subTest(ids=ids, overflow=overflow):
+                keys = [prefix + str(i) for i in range(4)]
+                timer = prewarm.Scheduler()
+                for key in keys:
+                    timer.record("fixture", key, False, ids)
+                self.downloaded.clear()
+                for stamp, downloads in ((STAMP, 8), (EDIT, 12), (EDIT, 12)):
+                    self.stamps["2"] = stamp
+                    fallbacks = set()
+                    with (patch.object(service, "scheduler", timer),
+                          patch.object(service, "_upstream", side_effect=wide) as probes,
+                          patch.object(prewarm, "latest", return_value=history) as latest):
+                        for _ in range(4):
+                            before = len(self.downloaded)
+                            probes.reset_mock()
+                            latest.reset_mock()
+                            timer.tick(service.warm_submit, resolve=service.active_pages)
+                            self.drain()
+                            self.assertEqual(timer.calls, latest.call_count + probes.call_count +
+                                             len(self.downloaded) - before)
+                            self.assertLessEqual(timer.calls, 8)
+                    self.assertEqual(len(self.downloaded), downloads)
+                    self.assertEqual(fallbacks, {(k, v) for k in keys for v in overflow})
+                    for key in keys:
+                        self.assertEqual([item[2] for item in self.downloaded if item[0] == key],
+                                         ["1", "2"] if stamp == STAMP else ["1", "2", "2"])
+                        for scope in ([], ids):
+                            result = self.call(fileKey=key, nodeIds=scope)
+                            self.assertEqual(result["state"], "ready")
+                            self.assertEqual(result["total"], 166 if stamp == STAMP else 1)
+
+    def test_wide_probe_foreground_takes_over_warm_flight(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import prewarm
+        import threading
+        import urllib.error
+
+        args = dict(fileKey="demo", version="2")
+        for mode in ("alone", "joined", "limited"):
+            with self.subTest(mode=mode), ThreadPoolExecutor(max_workers=2) as pool:
+                timer = service.Scheduler()
+                timer.calls = prewarm.MAX_CALLS - 3
+                entered, release = threading.Event(), threading.Event()
+                endpoints = []
+
+                def wide(key, token, endpoint, params, limit):
+                    endpoints.append(endpoint)
+                    if not endpoint:
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                        raise OverflowError
+                    if mode == "limited":
+                        raise urllib.error.HTTPError("", 429, "", {"Retry-After": "17"}, None)
+                    return self.head(key, token, endpoint, params, limit)
+
+                with patch.multiple(service, scheduler=timer, _upstream=wide):
+                    warm = pool.submit(service._cache_fetch, "design_head", args, "fixture", True)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        if mode != "alone":
+                            joined = service._cache_fetch("design_head", args, "fixture", pool=pool)
+                    finally:
+                        release.set()
+                    result = warm.result(timeout=5)
+                    self.assertEqual(timer.calls, prewarm.MAX_CALLS - 2)
+                    self.assertFalse(service._flights)
+                    if mode == "alone":
+                        self.assertEqual(result["state"], "busy")
+                        self.assertEqual(endpoints, [""])
+                        continue
+                    self.assertEqual(joined.result(timeout=5), result)
+                    self.assertEqual(endpoints, ["", "/nodes"])
+                    if mode == "joined":
+                        self.assertEqual(result["lastModified"], STAMP)
+                    else:
+                        self.assertEqual((result["status"], result["retryAfter"]), (429, 17))
+                        self.assertIn("fixture", timer.after)
+
+    def test_warm_job_promotion_before_and_during_download(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import prewarm
+        import threading
+        import urllib.error
+
+        for mode in ("queued", "poll", "running", "limited", "alone"):
+            with self.subTest(mode=mode), ThreadPoolExecutor(max_workers=1) as pool:
+                self.pair["fileKey"] = mode
+                timer = service.Scheduler()
+                entered, release = threading.Event(), threading.Event()
+
+                def download(path, key, version, token, paths):
+                    if mode == "running" and version == "1":
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                    if mode == "limited":
+                        raise urllib.error.HTTPError("", 429, "", {"Retry-After": "17"}, None)
+                    return self.download(path, key, version, token, paths)
+
+                with patch.object(service, "scheduler", timer), patch.object(engine, "download", download):
+                    self.assertEqual(service.warm_submit("fixture", self.pair), "queued")
+                    job, = service.jobs
+                    if mode == "running":
+                        work = pool.submit(self.drain)
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            timer.calls = prewarm.MAX_CALLS
+                            self.assertEqual(self.call(True)["jobId"], job)
+                        finally:
+                            release.set()
+                        work.result(timeout=5)
+                    else:
+                        timer.calls = prewarm.MAX_CALLS
+                        timer.backoff("fixture", 60)
+                        if mode != "alone":
+                            result = self.call(mode != "poll")
+                            self.assertEqual((result["state"], result["jobId"]), ("queued", job))
+                            self.assertEqual(service.pending.qsize(), 1)
+                        else:
+                            self.assertEqual(self.call(True, jobId="0" * 64)["error"],
+                                             "comparison_revision_mismatch")
+                        with self.assertRaises(StopIteration):
+                            service.worker()
+                    poll = self.call(jobId=job)
+                    self.assertEqual(timer.calls, prewarm.MAX_CALLS)
+                    downloads = [v for k, _, v, _ in self.downloaded if k == mode]
+                    if mode == "alone":
+                        self.assertEqual(poll["state"], "not_found")
+                        self.assertEqual(downloads, [])
+                    elif mode == "limited":
+                        self.assertEqual(poll.get("state"), "failed")
+                        self.assertEqual((poll["status"], poll["retryAfter"]), (429, 17))
+                        service.jobs.clear()
+                    else:
+                        self.assertEqual(poll["state"], "ready")
+                        self.assertEqual(poll["total"], 166)
+                        self.assertEqual(downloads, ["1", "2"])
+
+    def test_legacy_pagination_guard_before_reclaim(self):
+        import os
+        from types import SimpleNamespace
+
+        for key, scoped, pressure, cascade, changed in (
+                ("pressure", False, True, False, True), ("ttl", True, False, False, True),
+                ("cascade", False, False, True, True), ("scope", True, True, True, True),
+                ("mixed", True, False, False, True),
+                ("unchanged", True, False, False, False)):
+            with self.subTest(key=key):
+                self.pair["fileKey"] = key
+                self.stamps["2"] = STAMP
+                root = self.root / service._ns_name(service._token_digest("fixture"), key, False)
+                root.mkdir()
+                for v in ("1", "2"):
+                    engine.snapshot(root, key, v, "fixture", False, lambda *_: None)
+                ids = ("1",) if scoped else ()
+                old = service._job_hash(root.name, key, ("1", "2"), False, ids)
+                status = root / (old + ".json")
+                status.write_bytes(engine.encode(dict(snapshots=[
+                    engine.read_version_info(root / v) for v in ("1", "2")])))
+                db = root / (old + ".db")
+                db.touch()
+                if key == "mixed":
+                    replacement = service._revision_path(root, "1", STAMP, False)
+                    replacement.parent.mkdir()
+                    (root / "1").rename(replacement)
+                for path in ([root / "2"] if cascade else [status, db]):
+                    os.utime(path, (1, 1))
+
+                def usage(_):
+                    return SimpleNamespace(free=engine.RESERVE - int(status.exists()))
+
+                with patch.object(service.shutil, "disk_usage", usage):
+                    service.reclaim(pressure=pressure)
+                self.assertFalse(status.exists() or db.exists())
+                self.assertEqual((root / "2").exists(), not cascade)
+                self.restart()
+                if changed:
+                    self.stamps["2"] = EDIT
+                fresh = self.ready(nodeIds=list(ids))
+                self.restart()
+                self.rejected(fresh["jobId"], nodeIds=list(ids))
+                self.assertEqual(self.call(nodeIds=list(ids))["jobId"], fresh["jobId"])
+                for start in (True, False):
+                    page = dict(nodeIds=list(ids), offset=1)
+                    valid = self.call(start, jobId=fresh["jobId"], **page)
+                    self.assertEqual(valid["state"], "ready")
+                    self.assertEqual(self.call(start, jobId=old, **page)["error"],
+                                     "comparison_revision_mismatch")
+                    unbound = self.call(start, **page)
+                    if changed:
+                        self.assertEqual(unbound.get("error"), "pin_job_id_for_pagination")
+                    else:
+                        self.assertEqual(unbound["changes"], valid["changes"])
+                self.assertEqual([v for k, _, v, _ in self.downloaded if k == key],
+                                 ["1", "2", "2"] if changed else ["1", "2"])
+
+    def test_legacy_preparation_dependency_and_empty_dirs(self):
+        import os
+
+        base = self.root / service._ns_name(service._token_digest("fixture"), "demo", False)
+        base.mkdir()
+        source = engine.snapshot(base, "demo", "2", "fixture", False, lambda *_: None)
+        for stamp in (STAMP, EDIT):
+            self.stamps["2"] = stamp
+            self.assertEqual(self.snapshot("prepare_snapshot")["state"], "queued")
+            self.drain()
+            state = self.snapshot("prepare_snapshot")
+            self.assertEqual(state["snapshots"][0]["lastModified"], stamp)
+            self.assertNotIn(base.name, json.dumps(state))
+        self.assertEqual(len(self.downloaded), 2)
+        legacy_ns, latest_ns = [service._revision_path(base, "2", m, False).parent
+                                for m in (STAMP, EDIT)]
+        status, = legacy_ns.glob("*.json")
+        self.assertEqual(service._dep_versions(status), (source,))
+        for target in (source, latest_ns / "2"):
+            os.utime(target, (1, 1))
+        service.reclaim()
+        self.assertFalse(status.exists() or source.exists())
+        self.assertFalse(legacy_ns.exists() or latest_ns.exists())
+        self.assertEqual(self.snapshot("prepare_snapshot")["state"], "queued")
+        self.drain()
+        result = self.snapshot("prepare_snapshot")
+        self.assertEqual(result["snapshots"][0]["lastModified"], EDIT)
+        self.assertEqual(len(self.downloaded), 3)
+
+    def test_unreadable_legacy_status_never_authorizes_pagination(self):
+        root = self.root / service._ns_name(service._token_digest("fixture"), "demo", False)
+        root.mkdir()
+        legacy = service._job_hash(root.name, "demo", ("1", "2"), False, ("1",))
+        status = root / (legacy + ".json")
+        status.write_bytes(engine.encode(dict(snapshots=[
+            dict(version=v, lastModified=STAMP, geometry=False) for v in ("1", "2")])))
+        read = Path.read_bytes
+
+        def deny(p):
+            if p == status:
+                raise PermissionError
+            return read(p)
+
+        self.stamps["2"] = EDIT
+        with patch.object(Path, "read_bytes", deny):
+            service.remove_group([status])
+            self.assertTrue(status.exists())
+            self.assertEqual(self.call(True, offset=1).get("error"), "pin_job_id_for_pagination")
+            self.assertTrue(service.pending.empty())
+            fresh = self.ready()
+        self.restart()
+        self.assertEqual(self.call(offset=1).get("error"), "pin_job_id_for_pagination")
+        self.assertEqual(self.call(offset=1, jobId=fresh["jobId"])["error"], "comparison_revision_mismatch")
+        self.assertEqual(self.call()["jobId"], fresh["jobId"])
+        self.assertEqual(self.call(offset=1, jobId=fresh["jobId"])["state"], "ready")
+
+    def test_migrate_surviving_legacy_scope(self):
+        import os
+        import time
+
+        def download(path, key, version, token, paths):
+            stamp = self.stamps[version]
+            self.downloaded.append((key, version))
+            changed = {2, 3} if stamp == STAMP else {4, 5}
+            page = node(1, *(node(i, text="edit" if version == "2" and i in changed else "")
+                             for i in range(2, 6)))
+            raw = engine.encode(dict(version=version, lastModified=stamp,
+                                     document=node(0, page, node(9, text=version))))
+            path.write_bytes(raw)
+            return engine.digest(raw)
+
+        self.enterContext(patch.object(engine, "download", download))
+        for key, first, changed in (("full", [], True), ("other", ["9"], True),
+                                    ("same", ["1"], True), ("stable", [], False)):
+            with self.subTest(first=first, changed=changed):
+                self.stamps["2"] = STAMP
+                self.pair["fileKey"] = key
+                base = self.root / service._ns_name(service._token_digest("fixture"), key, False)
+                base.mkdir()
+                versions = ["1", "2"]
+                dirs = [engine.snapshot(base, key, v, "fixture", False, lambda *_: None)
+                        for v in versions]
+                # Use the actual pre-upgrade job layout and remove only its
+                # full result through the ordinary TTL sweep.
+                old = service.comparison(base, [key, versions, False, ["1"]], dirs,
+                                         [True, True], time.monotonic())
+                full = engine.digest(engine.encode([base.name, [key, versions, False, []]]))
+                self.assertEqual(old["jobId"], engine.digest(engine.encode(
+                    [base.name, [key, versions, False, ["1"]]])))
+                for path in base.glob(full + ".*"):
+                    os.utime(path, (1, 1))
+                service.reclaim()
+                self.assertFalse((base / (full + ".json")).exists())
+                self.assertFalse((base / (full + ".pin")).exists())
+                # A pre-upgrade sweep did not leave any migration records.
+                for path in base.glob("*.prior"):
+                    path.unlink()
+                legacy = list(base.glob(old["jobId"] + ".*"))
+                self.assertEqual({p.suffix for p in legacy}, {".json", ".db"})
+                self.restart()
+                if changed:
+                    self.stamps["2"] = EDIT
+                    self.assertEqual(self.call(True, nodeIds=first, offset=1).get("error"),
+                                     "pin_job_id_for_pagination")
+                    self.assertTrue(service.pending.empty())
+                self.ready(nodeIds=first)
+                fresh = self.ready(nodeIds=["1"], limit=1)
+                self.assertEqual(fresh["changes"][0]["id"], "4" if changed else "2")
+                self.assertEqual([v for k, v in self.downloaded if k == key],
+                                 ["1", "2", "2"] if changed else ["1", "2"])
+                # An old client may return after the old scope itself expires.
+                service.remove_group(legacy)
+                self.restart()
+                self.rejected(fresh["jobId"], nodeIds=["1"])
+                self.assertEqual(self.call(nodeIds=["1"])["jobId"], fresh["jobId"])
+                for start in (False, True):
+                    for view in ("page", "compact"):
+                        page = dict(nodeIds=["1"], offset=1, limit=1, view=view)
+                        valid = self.call(start, jobId=fresh["jobId"], **page)
+                        self.assertEqual(valid["changes"][0]["id"], "5" if changed else "3")
+                        self.assertEqual(self.call(start, jobId=old["jobId"], **page)["error"],
+                                         "comparison_revision_mismatch")
+                        unbound = self.call(start, **page)
+                        if changed:
+                            self.assertEqual(unbound.get("error"), "pin_job_id_for_pagination", unbound)
+                            self.assertNotIn("changes", unbound)
+                        else:
+                            self.assertEqual(unbound["changes"], valid["changes"])
+
+    def test_legacy_reuse_and_eviction(self):
+        import os
+
+        base = self.root / service._ns_name(service._token_digest("fixture"), "demo", False)
+        base.mkdir()
+        for v in ("1", "2"):
+            engine.snapshot(base, "demo", v, "fixture", False, lambda *_: None)
+        snapshots = [engine.read_version_info(base / v) for v in ("1", "2")]
+        legacy_job = engine.digest(engine.encode([base.name, ["demo", ["1", "2"], False, []]]))
+        (base / (legacy_job + ".json")).write_bytes(engine.encode(dict(snapshots=snapshots)))
+        (base / (legacy_job + ".db")).write_bytes(b"must not be read")
+        self.stamps["2"] = EDIT
+        for start in (False, True):
+            self.assertEqual(self.call(start, offset=1).get("error"), "pin_job_id_for_pagination")
+        self.assertTrue(service.pending.empty())
+        fresh = self.ready()
+        self.assertEqual(fresh["total"], 1)
+        self.assertEqual([d[2] for d in self.downloaded], ["1", "2", "2"])
+        self.assertEqual(self.call(offset=1)["error"], "pin_job_id_for_pagination")
+        self.assertEqual(service.read_version_info(base / "2")["lastModified"], STAMP)
+        path = service._revision_path(base, "2", EDIT, False)
+        ticket = self.snapshot("download_snapshot")
+        os.utime(path, (1, 1))
+        service.reclaim()
+        self.assertTrue(path.exists())
+        del service.tickets[ticket["ticket"]]
+        service.reclaim()
+        self.assertFalse(path.exists())
+        self.assertFalse((base / (fresh["jobId"] + ".db")).exists())
+        self.assertEqual(self.ready()["total"], 1)
+        self.assertEqual(self.call(offset=1)["error"], "pin_job_id_for_pagination")
+
+    def test_probe_pool_parallelism_dedup_timeout_and_shutdown(self):
+        import threading
+        import urllib.error
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1. Both ends of a comparison MUST probe in parallel when a _ProbePool is supplied.
+        barrier = threading.Barrier(2, timeout=5)
+        seen_versions = []
+        seen_lock = threading.Lock()
+
+        def parallel_head(key, token, endpoint, params, limit):
+            v = params["version"]
+            with seen_lock:
+                seen_versions.append(v)
+            barrier.wait()
+            return {"version": v, "lastModified": self.stamps[v]}
+
+        pool = service._ProbePool(max_workers=3)
+        try:
+            with patch.object(service, "_upstream", parallel_head):
+                ans, body = service._dispatch_encoded("figma_compare_result", self.pair, "fixture", pool)
+            self.assertEqual(ans["state"], "not_found")
+            self.assertEqual(sorted(seen_versions), ["1", "2"])
+            self.assertTrue(body)
+        finally:
+            pool.shutdown()
+
+        # 2. _Flight multi-waiter wakeup and timeout cleanup.
+        flight = service._Flight(warm=False)
+        with self.assertRaises(TimeoutError):
+            flight.result(timeout=0.01)
+        self.assertIsNone(flight._waiter)
+        self.assertIsNone(flight._waiters)
+        with ThreadPoolExecutor(max_workers=6) as waiters:
+            futs = [waiters.submit(flight.result, 5) for _ in range(6)]
+            flight.set_result({"state": "ready", "version": "2"})
+            self.assertEqual([f.result(timeout=5) for f in futs], [{"state": "ready", "version": "2"}] * 6)
+        self.assertEqual(flight.result(timeout=0.01), {"state": "ready", "version": "2"})
+
+        # 3. Submitting to a shut-down _ProbePool fails safe with busy and leaves no leaked flight.
+        token_hash = service._token_digest("fixture")
+        res = service._probe_head(token_hash, "fixture", "demo", False, "2", pool=pool)
+        self.assertEqual(res.result(timeout=1), {"state": "busy"})
+        self.assertFalse(service._flights)
+
+        # 4. Synchronous explicit probe failure MUST NOT fall back to a cached design_head entry.
+        with patch.object(service, "_heads", service._BoundedLRU(16)):
+            warm_head = service._cache_fetch(
+                "design_head", dict(fileKey="demo", version="2", maxAgeMs=2000), "fixture"
+            )
+            self.assertEqual(warm_head["state"], "ready")
+            with patch.object(service, "_upstream", side_effect=urllib.error.HTTPError(
+                "https://api.figma.com", 403, "Forbidden", {}, None
+            )):
+                failed = service.dispatch("figma_compare_result", self.pair, "fixture")
+                self.assertEqual(failed["state"], "error")
+                self.assertEqual(failed["status"], 403)
+                # Cached head for explicit version was invalidated before I/O.
+                again = service._cache_fetch(
+                    "design_head", dict(fileKey="demo", version="2", maxAgeMs=2000), "fixture"
+                )
+                self.assertEqual(again["state"], "error")
+                self.assertEqual(again["status"], 403)
+
+        # 5. Hot path still rejects malformed inputs and invalid/mismatched upstream versions.
+        with self.assertRaises(ValueError):
+            service.dispatch("figma_compare_result", dict(self.pair, fileKey="../bad"), "fixture")
+        with self.assertRaises(ValueError):
+            service.dispatch("figma_compare_result", dict(self.pair, fromVersion="bad"), "fixture")
+        for bad_ver in (None, 1, "999"):
+            with patch.object(service, "_upstream", return_value={"version": bad_ver, "lastModified": STAMP}):
+                bad_res = service.dispatch("figma_compare_result", self.pair, "fixture")
+                self.assertEqual(bad_res["state"], "error")
+                self.assertEqual(bad_res["error"], "ValueError")
+
+    def test_probe_pool_start_failure_scale_up_and_worker_exception_recovery(self):
+        import threading
+
+        token_hash = service._token_digest("fixture")
+
+        def probe_key(pool, key):
+            return service._probe_head(token_hash, "fixture", key, False, "2", pool=pool)
+
+        # 1. Cold start failure (1x and 3x consecutively): atomic rollback, no replay, busy immutable, clean recovery.
+        for failures in (1, 3):
+            with self.subTest(cold_start_failures=failures):
+                pool = service._ProbePool(max_workers=3)
+                seen = []
+
+                def up(key, token, endpoint, params, limit):
+                    seen.append(key)
+                    return {"version": "2", "lastModified": STAMP}
+
+                try:
+                    with patch.object(service, "_upstream", up):
+                        with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                            rejected = [probe_key(pool, f"discard{i}") for i in range(failures)]
+                            self.assertEqual([f.result(timeout=1)["state"] for f in rejected], ["busy"] * failures)
+                            self.assertEqual(pool._pending, 0)
+                            self.assertEqual(pool._queue.qsize(), 0)
+                            self.assertEqual(len(pool._threads), 0)
+                            self.assertFalse(service._flights)
+                            self.assertEqual(seen, [])
+                        # Same-key retry and fresh key both succeed after recovery; rejected flights stay busy.
+                        same_key = probe_key(pool, "discard0")
+                        fresh = probe_key(pool, f"fresh{failures}")
+                        self.assertEqual(same_key.result(timeout=5)["state"], "ready")
+                        self.assertEqual(fresh.result(timeout=5)["state"], "ready")
+                        self.assertEqual(sorted(seen), sorted(["discard0", f"fresh{failures}"]))
+                        self.assertEqual([f.result(timeout=1)["state"] for f in rejected], ["busy"] * failures)
+                        # Write-once guard: a completed busy flight can never flip to ready.
+                        rejected[0].set_result({"state": "ready"})
+                        self.assertEqual(rejected[0].result(timeout=1)["state"], "busy")
+                finally:
+                    pool.shutdown()
+                self.assertEqual(len(pool._threads), 0)
+                self.assertEqual(pool._pending, 0)
+
+        # 2. Scale-up failure while an existing worker is busy: safe reject, no replay by live worker, recovery to parallel.
+        pool = service._ProbePool(max_workers=3)
+        entered_a, release_a = threading.Event(), threading.Event()
+        seen = []
+        seen_lock = threading.Lock()
+
+        def controlled_up(key, token, endpoint, params, limit):
+            with seen_lock:
+                seen.append(key)
+            if key == "activeA":
+                entered_a.set()
+                self.assertTrue(release_a.wait(5))
+            return {"version": "2", "lastModified": STAMP}
+
+        try:
+            with patch.object(service, "_upstream", controlled_up):
+                flight_a = probe_key(pool, "activeA")
+                self.assertTrue(entered_a.wait(5))
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                    flight_b = probe_key(pool, "rejectedB")
+                    self.assertEqual(flight_b.result(timeout=1)["state"], "busy")
+                    self.assertEqual(pool._pending, 1)
+                    self.assertEqual(pool._queue.qsize(), 0)
+                    self.assertEqual(len(pool._threads), 1)
+                    self.assertEqual(len(service._flights), 1)
+                release_a.set()
+                self.assertEqual(flight_a.result(timeout=5)["state"], "ready")
+                self.assertEqual(flight_b.result(timeout=1)["state"], "busy")
+                self.assertEqual(seen, ["activeA"])
+                self.assertFalse(service._flights)
+
+            # After recovery, scaling up to 2 parallel workers succeeds cleanly.
+            barrier = threading.Barrier(2, timeout=5)
+
+            def par_up(key, token, endpoint, params, limit):
+                barrier.wait()
+                return {"version": "2", "lastModified": STAMP}
+
+            with patch.object(service, "_upstream", par_up):
+                f1 = probe_key(pool, "par1")
+                f2 = probe_key(pool, "par2")
+                self.assertEqual(f1.result(timeout=5)["state"], "ready")
+                self.assertEqual(f2.result(timeout=5)["state"], "ready")
+                self.assertEqual(len(pool._threads), 2)
+        finally:
+            release_a.set()
+            pool.shutdown()
+        self.assertEqual(len(pool._threads), 0)
+
+        # 3. Worker task exception (Exception and BaseException): wakes waiter, preserves newer same-key flight, keeps serving.
+        pool = service._ProbePool(max_workers=2)
+        try:
+            # 3a. Unexpected Exception on an owned flight wakes waiter and cleans only its own flight.
+            owned_id = (token_hash, "ownedKey", "design_head", "", False, "2", None, False)
+            owned_flight = service._Flight(warm=False)
+            with service.lock:
+                service._flights[owned_id] = owned_flight
+
+            def fail_owned(identity, token, params, flight):
+                raise RuntimeError("boom owned")
+
+            pool.submit(fail_owned, owned_id, "fixture", {}, owned_flight)
+            owned_res = owned_flight.result(timeout=5)
+            self.assertEqual(owned_res["state"], "error")
+            self.assertEqual(owned_res["error"], "RuntimeError")
+            self.assertNotIn(owned_id, service._flights)
+
+            # 3b. Exception on a stale flight MUST NOT evict a newer same-key flight in _flights.
+            shared_id = (token_hash, "sameKey", "design_head", "", False, "2", None, False)
+            stale_flight = service._Flight(warm=False)
+            newer_flight = service._Flight(warm=False)
+            with service.lock:
+                service._flights[shared_id] = newer_flight
+
+            pool.submit(fail_owned, shared_id, "fixture", {}, stale_flight)
+            stale_res = stale_flight.result(timeout=5)
+            self.assertEqual(stale_res["state"], "error")
+            with service.lock:
+                self.assertIs(service._flights.get(shared_id), newer_flight)
+                service._flights.pop(shared_id, None)
+
+            # 3c. Pool remains alive and serves new probes after exceptions.
+            with patch.object(service, "_upstream", return_value={"version": "2", "lastModified": STAMP}):
+                after_exc = probe_key(pool, "afterExc")
+                self.assertEqual(after_exc.result(timeout=5)["state"], "ready")
+
+            # 3d. Fatal BaseException removes dead thread, wakes flight, and allows clean recovery.
+            class _SyntheticFatal(BaseException):
+                pass
+
+            fatal_id = (token_hash, "fatalKey", "design_head", "", False, "2", None, False)
+            fatal_flight = service._Flight(warm=False)
+            with service.lock:
+                service._flights[fatal_id] = fatal_flight
+
+            def fail_fatal(identity, token, params, flight):
+                raise _SyntheticFatal("fatal")
+
+            with patch.object(threading, "excepthook", lambda args: None):
+                pool.submit(fail_fatal, fatal_id, "fixture", {}, fatal_flight)
+                fatal_res = fatal_flight.result(timeout=5)
+            self.assertEqual(fatal_res["state"], "error")
+            self.assertNotIn(fatal_id, service._flights)
+            with patch.object(service, "_upstream", return_value={"version": "2", "lastModified": STAMP}):
+                after_fatal = probe_key(pool, "afterFatal")
+                self.assertEqual(after_fatal.result(timeout=5)["state"], "ready")
+        finally:
+            pool.shutdown()
+        self.assertEqual(len(pool._threads), 0)
+        self.assertEqual(pool._pending, 0)
+
+    def test_probe_inline_owner_only_takes_its_own_submission(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = service._ProbePool(1)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        token_hash = service._token_digest("fixture")
+
+        def block():
+            entered.set()
+            release.wait(5)
+
+        def upstream(key, token, endpoint, params, limit):
+            calls.append((key, params["version"], threading.current_thread()))
+            return fixture_head(key, token, endpoint, params, limit)
+
+        def pair(key):
+            return service._probe_versions("fixture", key, False, ("1", "2"), pool=pool)
+
+        def queued(key):
+            return service._probe_head(token_hash, "fixture", key, False, "2", pool=pool)
+
+        with patch.object(service, "_upstream", upstream), ThreadPoolExecutor(5) as readers:
+            try:
+                # Stop the only worker before dequeue. An unrelated flight at
+                # the front must not be stolen, even by another caller joining it.
+                pool.submit(block)
+                self.assertTrue(entered.wait(5))
+                other = queued("other")
+                joined = threading.Event()
+                original = service._Flight.result
+
+                def observe(flight, timeout=None):
+                    if flight is other and timeout == 32:
+                        joined.set()
+                    return original(flight, timeout)
+
+                with patch.object(service._Flight, "result", observe):
+                    reader = readers.submit(pair, "other")
+                    self.assertTrue(joined.wait(5))
+                    self.assertIs(queued("other"), other)
+                    with self.assertRaises(TimeoutError):
+                        other.result(0.001)
+                    waiting = [readers.submit(other.result, 5) for _ in range(4)]
+                    for _ in range(32):
+                        self.assertEqual(pair("own"), ((STAMP, STAMP), None))
+                        self.assertEqual(pool._pending, 2)
+                        self.assertEqual(pool._queue.qsize(), 1)
+                    self.assertEqual([(k, v) for k, v, _ in calls], [("other", "1")] +
+                                     [("own", v) for v in ("1", "2")] * 32)
+                    self.assertTrue(all(t is threading.current_thread() for _, _, t in calls[1:]))
+                    pool.shutdown(wait=False)
+                    release.set()
+                    self.assertEqual(reader.result(5), ((STAMP, STAMP), None))
+                    for w in waiting:
+                        self.assertIs(w.result(5), other.result(0))
+                    self.assertEqual([(k, v) for k, v, _ in calls if k == "other"],
+                                     [("other", "1"), ("other", "2")])
+            finally:
+                release.set()
+                pool.shutdown()
+        self.assertEqual((pool._pending, pool._queue.qsize(), pool._threads), (0, 0, []))
+        self.assertFalse(service._flights)
+
+    def test_probe_worker_owns_dequeued_item_before_fetch(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = service._ProbePool(1)
+        owned, tried, release = threading.Event(), threading.Event(), threading.Event()
+        execute, attempt = pool._execute, pool.run_if_queued
+        seen = []
+
+        def paused(fn, args):
+            owned.set()
+            release.wait(5)
+            execute(fn, args)
+
+        def try_inline(ticket):
+            attempt(ticket)
+            tried.set()
+
+        def upstream(key, token, endpoint, params, limit):
+            seen.append((params["version"], threading.current_thread()))
+            if params["version"] == "1" and not owned.wait(5):
+                raise TimeoutError
+            return fixture_head(key, token, endpoint, params, limit)
+
+        with patch.object(pool, "_execute", paused), patch.object(pool, "run_if_queued", try_inline), \
+                patch.object(service, "_upstream", upstream), ThreadPoolExecutor(1) as reader:
+            try:
+                request = reader.submit(service._probe_versions, "fixture", "demo", False, ("1", "2"), pool=pool)
+                self.assertTrue(tried.wait(5))
+                self.assertTrue(owned.is_set())
+                self.assertFalse(request.done())
+                self.assertEqual([v for v, _ in seen], ["1"])
+                self.assertEqual((pool._pending, pool._queue.qsize()), (1, 0))
+                worker = pool._threads[0]
+                release.set()
+                self.assertEqual(request.result(5), ((STAMP, STAMP), None))
+                self.assertEqual(seen[1:], [("2", worker)])
+            finally:
+                release.set()
+                pool.shutdown()
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(service._flights)
+
+    def test_probe_shutdown_waits_for_inline_work(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = service._ProbePool(1)
+        blocked, unblock = threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
+
+        def block():
+            blocked.set()
+            unblock.wait(5)
+
+        def upstream(key, token, endpoint, params, limit):
+            if params["version"] == "2":
+                entered.set()
+                release.wait(5)
+            return fixture_head(key, token, endpoint, params, limit)
+
+        with patch.object(service, "_upstream", upstream), ThreadPoolExecutor(2) as executor:
+            try:
+                pool.submit(block)
+                self.assertTrue(blocked.wait(5))
+                worker = pool._threads[0]
+                pair = executor.submit(service._probe_versions, "fixture", "demo", False, ("1", "2"), pool=pool)
+                self.assertTrue(entered.wait(5))
+                pool.shutdown(wait=False)
+                unblock.set()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(pool._pending, 1)
+                closed = executor.submit(pool.shutdown)
+                with self.assertRaises(TimeoutError):
+                    closed.result(0.02)
+                release.set()
+                self.assertEqual(pair.result(5), ((STAMP, STAMP), None))
+                closed.result(5)
+            finally:
+                unblock.set()
+                release.set()
+                pool.shutdown()
+        self.assertEqual((pool._pending, pool._queue.qsize(), pool._threads), (0, 0, []))
+        self.assertFalse(service._flights)
+
+    def test_probe_last_worker_failure_completes_backlog(self):
+        import threading
+
+        class Fatal(BaseException):
+            pass
+
+        token_hash = service._token_digest("fixture")
+        for closing in (True, False):
+            pool = service._ProbePool(1)
+            entered, release = threading.Event(), threading.Event()
+
+            def crash():
+                entered.set()
+                release.wait(5)
+                raise Fatal()
+
+            def probe():
+                return service._probe_head(token_hash, "fixture", "demo", False, "2", pool=pool)
+
+            with self.subTest(closing=closing), patch.object(threading, "excepthook", lambda a: None), \
+                    patch.object(service, "_upstream", side_effect=fixture_head) as upstream:
+                try:
+                    pool.submit(crash)
+                    self.assertTrue(entered.wait(5))
+                    worker = pool._threads[0]
+                    rejected = probe()
+                    self.assertIs(probe(), rejected)
+                    if closing:
+                        pool.shutdown(wait=False)
+                    with patch.object(threading.Thread, "start", side_effect=RuntimeError("exhausted")):
+                        release.set()
+                        worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                    failed = rejected.result(1)
+                    self.assertEqual((failed["state"], failed["retryable"]), ("error", True))
+                    self.assertFalse(service._flights)
+                    self.assertEqual((pool._pending, pool._queue.qsize(), pool._threads), (0, 0, []))
+                    upstream.assert_not_called()
+                    if not closing:
+                        self.assertEqual(probe().result(5)["state"], "ready")
+                        upstream.assert_called_once()
+                        self.assertIs(rejected.result(0), failed)
+                finally:
+                    release.set()
+                    pool.shutdown()
+            self.assertFalse(service._flights)
+
+
 class TestSnapshot(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -334,6 +1690,74 @@ os.kill(os.getpid(), signal.SIGKILL)
                 req = factory.return_value.open.call_args.args[0]
                 self.assertEqual(req.full_url, "https://api.figma.com/v1/files/file" + suffix)
 
+    def test_upstream_opener_reuses_tls_context_and_preserves_security(self):
+        import io
+        import ssl
+        import threading
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+
+        saved_opener = service._upstream_opener
+        service._upstream_opener = None
+        seen_headers = []
+        seen_lock = threading.Lock()
+
+        def fake_open(opener_self, req, timeout=None):
+            with seen_lock:
+                seen_headers.append((
+                    req.full_url,
+                    req.get_header("X-figma-token"),
+                    req.get_header("Cache-control"),
+                    timeout,
+                ))
+            return io.BytesIO(engine.encode({"version": "1", "lastModified": STAMP}))
+
+        try:
+            with (patch.object(urllib.request.OpenerDirector, "open", fake_open),
+                  patch.object(ssl, "_create_default_https_context", wraps=ssl._create_default_https_context) as ctx):
+                barrier = threading.Barrier(6, timeout=5)
+
+                def invoke(i):
+                    barrier.wait()
+                    tok = f"tok-{i}"
+                    res = service._upstream("demo", tok, "", {"version": "1", "depth": 1}, 4096)
+                    self.assertEqual(res["version"], "1")
+                    return service._get_upstream_opener()
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    openers = list(pool.map(invoke, range(6)))
+                for i in range(6, 12):
+                    res = service._upstream("demo", f"tok-{i}", "", {"version": "1", "depth": 1}, 4096)
+                    self.assertEqual(res["version"], "1")
+                self.assertEqual(ctx.call_count, 1)
+                self.assertTrue(all(op is openers[0] for op in openers))
+
+            opener = service._get_upstream_opener()
+            https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+            self.assertEqual(len(https_handlers), 1)
+            ssl_ctx = https_handlers[0]._context
+            self.assertEqual(ssl_ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ssl_ctx.check_hostname)
+            self.assertFalse(any(isinstance(h, urllib.request.HTTPCookieProcessor) for h in opener.handlers))
+            self.assertTrue(any(isinstance(h, service._NoRedirect) for h in opener.handlers))
+
+            redir_handler = service._NoRedirect()
+            req = urllib.request.Request(
+                "https://api.figma.com/v1/files/demo?depth=1",
+                headers={"X-Figma-Token": "secret-tok"},
+            )
+            for code in (301, 302, 303, 307, 308):
+                self.assertIsNone(
+                    redir_handler.redirect_request(req, None, code, "Found", {}, "https://evil.example/steal")
+                )
+
+            self.assertEqual(len(seen_headers), 12)
+            tokens = sorted(item[1] for item in seen_headers)
+            self.assertEqual(tokens, sorted(f"tok-{i}" for i in range(12)))
+            self.assertTrue(all(item[2] == "no-cache" and item[3] == 15 for item in seen_headers))
+        finally:
+            service._upstream_opener = saved_opener
+
     def test_live_projection_and_pinned_projection(self):
         stamp = "2026-01-01T00:00:00Z"
         args = dict(fileKey="file", tool="figma_get_file_nodes", ids="1:2",
@@ -430,8 +1854,10 @@ os.kill(os.getpid(), signal.SIGKILL)
             engine.encode([engine.digest(b"test"), "file", False])
         )
         ns.mkdir()
-        with patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent):
-            info = self.build("1", node(0, node(1, text="深层文字")))
+        with (patch.object(self, "root", ns), patch.object(service, "ROOT", ns.parent),
+              patch.object(service, "_upstream", fixture_head)):
+            info = self.build("1", node(0, node(1, text="深层文字")), lastModified=STAMP)
+            info.update(geometry=False)
             (ns / "1" / "info.json").write_bytes(engine.encode(info))
             data = service.dispatch(
                 "figma_read_nodes",
@@ -587,6 +2013,9 @@ os.kill(os.getpid(), signal.SIGKILL)
             self.root.mkdir()
             self.build("1", node(0, node(1, node(3)), node(2)))
             self.build("2", node(0, node(1), node(2, node(3))))
+            fixture_pair(self.root, "abc")
+            self.enterContext(patch.object(service, "_upstream", fixture_head))
+            self.enterContext(patch.object(service, "scheduler", prewarm.Scheduler()))
             self.assertEqual(
                 service.active_pages((token, "abc", False), ["1", "2"], ["3"]),
                 ["2", "1", "3"],
@@ -668,7 +2097,7 @@ os.kill(os.getpid(), signal.SIGKILL)
 
         def download(path, key, v, token, paths):
             data = engine.encode(
-                {"version": v, "document": node(0, node(1, text=v), node(2))}
+                {"version": v, "lastModified": STAMP, "document": node(0, node(1, text=v), node(2))}
             )
             path.write_bytes(data)
             return engine.digest(data)
@@ -676,6 +2105,7 @@ os.kill(os.getpid(), signal.SIGKILL)
         with (
             patch.object(service, "ROOT", self.root),
             patch.object(service, "scheduler", timer),
+            patch.object(service, "_upstream", fixture_head),
             patch.object(service, "jobs", {}),
             patch.object(service, "pending", Jobs(8)),
             patch.object(prewarm, "latest", return_value=versions) as latest,
@@ -692,10 +2122,17 @@ os.kill(os.getpid(), signal.SIGKILL)
             self.assertEqual(service.pending.qsize(), 6)
             with self.assertRaises(Stop):
                 service.worker()
+            # Two history reads, four probes and two downloads fill the
+            # existing budget. A fresh window finishes the second pair.
+            self.assertEqual(timer.calls, prewarm.MAX_CALLS)
+            self.assertEqual(fetch.call_count, 2)
+            timer.tick(service.warm_submit)
+            with self.assertRaises(Stop):
+                service.worker()
             self.assertEqual(fetch.call_count, 4)
             self.assertEqual(service.jobs, {})
             timer.tick(service.warm_submit, True)
-            self.assertEqual(latest.call_count, 2)
+            self.assertEqual(latest.call_count, 4)
             timer.tick(service.warm_submit)
             self.assertTrue(service.pending.empty())
             self.assertEqual(timer.active(), before)
@@ -716,12 +2153,31 @@ os.kill(os.getpid(), signal.SIGKILL)
                         ],
                         "not_found",
                     )
+            unchanged = list(versions)
+            latest.side_effect = lambda key, token: versions if key == "x" else unchanged
             versions.insert(0, {"id": "3", "created_at": "2026-01-01T00:03:00Z"})
             timer.record("t", "x", False, head="3")
             timer.tick(service.warm_submit, True)
+            self.assertTrue(service.pending.empty())  # probe budget spent
+            timer.tick(service.warm_submit)
             with self.assertRaises(Stop):
                 service.worker()
             self.assertEqual(fetch.call_count, 5)
+            self.assertEqual(fetch.call_args.args[1:3], ("x", "3"))
+            self.assertEqual(service.jobs, {})
+            # With just one active file, a hot tick has budget for a new
+            # notification before the next timer window.
+            timer.drop(("t", "y", False))
+            timer.tick(service.warm_submit)
+            self.assertTrue(service.pending.empty())
+            versions.insert(0, {"id": "4", "created_at": "2026-01-01T00:04:00Z"})
+            timer.record("t", "x", False, head="4")
+            timer.tick(service.warm_submit, True)
+            self.assertEqual(service.pending.qsize(), 3)
+            with self.assertRaises(Stop):
+                service.worker()
+            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual(fetch.call_args.args[1:3], ("x", "4"))
             self.assertEqual(service.jobs, {})
 
 
@@ -744,7 +2200,7 @@ class ReportTests(unittest.TestCase):
                 if i == 1:
                     frame["children"] += (dict(node(400+int(version)), type="TEXT"),)
                 pages.append(dict(node(i, frame), type="CANVAS"))
-            raw = engine.encode(dict(version=version, document=node(0, *pages)))
+            raw = engine.encode(dict(version=version, lastModified=STAMP, document=node(0, *pages)))
             path.write_bytes(raw)
             return engine.digest(raw)
 
@@ -780,6 +2236,7 @@ class ReportTests(unittest.TestCase):
               patch.object(service, "scheduler", None),
               patch.object(service, "jobs", {}),
               patch.object(service, "pending", Jobs(8)),
+              patch.object(service, "_upstream", fixture_head),
               patch.object(engine, "download", side_effect=download) as fetch):
             self.assertEqual(call("compact", start=True)["state"], "queued")
             drain()
@@ -945,12 +2402,11 @@ class ReportTests(unittest.TestCase):
             root = Path(d) / engine.digest(
                 engine.encode([engine.digest(b"t"), "abc", False])
             )
-            job = engine.digest(
-                engine.encode([root.name, ["abc", ["1", "2"], False, []]])
-            )
             root.mkdir()
             for v in ("1", "2"):
                 (root / v).mkdir()
+            self.enterContext(patch.object(service, "_upstream", fixture_head))
+            job, snapshots = fixture_pair(root, "abc")
             row = engine.encode({"id": "1", "change": "added"})
             with contextlib.closing(sqlite3.connect(root / (job + ".db"))) as db:
                 db.execute("create table changes(seq integer primary key,data blob)")
@@ -961,6 +2417,7 @@ class ReportTests(unittest.TestCase):
             info = {
                 "state": "ready",
                 "complete": True,
+                "snapshots": snapshots,
                 "added": 53,
                 "removed": 0,
                 "modified": 0,
@@ -1130,7 +2587,10 @@ class OptimizedEngineTests(unittest.TestCase):
                 self.assertEqual(by_id["pos"], r["pos"])
 
         # Verify service.active_pages resolves moved node across spans delta
-        with patch.object(service, "ROOT", self.root):
+        fixture_pair(ns, "fk")
+        with (patch.object(service, "ROOT", self.root),
+              patch.object(service, "_upstream", fixture_head),
+              patch.object(service, "scheduler", service.Scheduler())):
             self.assertEqual(service.active_pages(("tok", "fk", False), ["1", "2"], ["3"]), ["2", "1", "3"])
 
     def test_legacy_v5_cross_compare_and_cache_invalidation(self):
@@ -1157,14 +2617,16 @@ class OptimizedEngineTests(unittest.TestCase):
         ns.mkdir()
         (ns / "1").mkdir()
         (ns / "2").mkdir()
-        job = engine.digest(engine.encode([ns.name, ["abc", ["1", "2"], False, []]]))
+        self.enterContext(patch.object(service, "_upstream", fixture_head))
+        job, snapshots = fixture_pair(ns, "abc")
         row = engine.encode({"id": "1", "change": "added"})
         with contextlib.closing(sqlite3.connect(ns / (job + ".db"))) as db:
             db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, data BLOB)")
             db.execute("INSERT INTO changes(data) VALUES(?)", (row,))
             db.commit()
         (ns / (job + ".json")).write_bytes(
-            engine.encode({"state": "ready", "complete": True, "added": 1, "removed": 0, "modified": 0})
+            engine.encode({"state": "ready", "complete": True, "added": 1, "removed": 0, "modified": 0,
+                           "snapshots": snapshots})
         )
         with patch.object(service, "ROOT", svc_root):
             args = {"fileKey": "abc", "fromVersion": "1", "toVersion": "2"}
@@ -1172,6 +2634,7 @@ class OptimizedEngineTests(unittest.TestCase):
             self.assertTrue(ans1["cacheHit"])
             ans2, raw2 = service._dispatch_encoded("figma_compare_result", args, "t")
             self.assertEqual(raw1, raw2)
+            (ns / "2" / "info.json").unlink()
             (ns / "2").rmdir()
             ans3, _ = service._dispatch_encoded("figma_compare_result", args, "t")
             self.assertEqual(ans3["state"], "not_found")
@@ -1224,9 +2687,7 @@ class RegressionAndHardeningTests(unittest.TestCase):
             ns.mkdir(exist_ok=True)
             (ns / "1").mkdir(exist_ok=True)
             (ns / "2").mkdir(exist_ok=True)
-            job = engine.digest(
-                engine.encode([ns.name, [file_key, ["1", "2"], False, []]])
-            )
+            job, snapshots = fixture_pair(ns, file_key)
             db_path = ns / (job + ".db")
             rows = []
             with contextlib.closing(sqlite3.connect(db_path)) as db:
@@ -1251,6 +2712,7 @@ class RegressionAndHardeningTests(unittest.TestCase):
                         "added": 0,
                         "removed": 0,
                         "modified": count,
+                        "snapshots": snapshots,
                     }
                 )
             )
@@ -1282,7 +2744,8 @@ class RegressionAndHardeningTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             return json.loads(data.decode())
 
-        with patch.object(service, "ROOT", svc_root):
+        with (patch.object(service, "ROOT", svc_root),
+              patch.object(service, "_upstream", fixture_head)):
             srv = service.Server(str(sock_path), service.Handler)
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
@@ -1385,6 +2848,7 @@ class RegressionAndHardeningTests(unittest.TestCase):
                             "added": 1,
                             "removed": 0,
                             "modified": 0,
+                            "snapshots": json.loads(status_a.read_bytes())["snapshots"],
                         }
                     )
                 )
@@ -2134,9 +3598,7 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
         c101 = ns / "101"
         build_legacy_full(c100, "100", doc_100)
         build_legacy_delta(c101, c100, "101", doc_101)
-        job = engine.digest(
-            engine.encode([ns.name, ["fkAtomic", ["100", "101"], False, []]])
-        )
+        job, snapshots = fixture_pair(ns, "fkAtomic", ("100", "101"))
         job_db = ns / (job + ".db")
         with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
             cmp_meta = engine.compare(c100, c101, job_db)
@@ -2146,7 +3608,7 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
         with patch.dict(os.environ, {"FIGMA_AUTO_MIGRATE": "0"}):
             agg_ref = aggregate.report([c100, c101], job_db, job_gz, total_changes)
         ref_jsonl_sha = hashlib.sha256(gzip.decompress(job_gz.read_bytes())).hexdigest()
-        cmp_meta.update(state="ready", jobId=job, aggregate=agg_ref)
+        cmp_meta.update(state="ready", jobId=job, aggregate=agg_ref, snapshots=snapshots)
         (ns / (job + ".json")).write_bytes(engine.encode(cmp_meta))
 
         stop_readers = threading.Event()
@@ -2210,7 +3672,8 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
             except Exception as exc:  # noqa: BLE001
                 reader_errors.append(f"reader-{idx}: {exc!r}")
 
-        with patch.object(service, "ROOT", conc_root):
+        with (patch.object(service, "ROOT", conc_root),
+              patch.object(service, "_upstream", fixture_head)):
             readers = [threading.Thread(target=reader_worker, args=(i,)) for i in range(4)]
             for t in readers:
                 t.start()

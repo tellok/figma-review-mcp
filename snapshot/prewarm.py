@@ -64,7 +64,8 @@ def retry_seconds(value):
 
 
 class Scheduler:
-    def __init__(self):
+    def __init__(self, on_denied=None):
+        self._on_denied = on_denied
         self.lock = threading.RLock()
         self.activity = {}
         self.after = {}
@@ -73,6 +74,8 @@ class Scheduler:
         self.remaining = MAX_JOBS
         self.wake = threading.Event()
         self.checked = {}
+        self.revisions = {}
+        self.rotation = 0
 
     def record(self, token, key, paths, ids=(), head=None):
         now = time.monotonic()
@@ -134,71 +137,97 @@ class Scheduler:
                 self.after.get(token, 0), time.monotonic() + retry_seconds(value)
             )
 
-    def charge(self, token):
+    def charge(self, token, reserve=0):
         with self.lock:
-            if self.calls >= MAX_CALLS or self.after.get(token, 0) > time.monotonic():
+            if self.calls >= MAX_CALLS - reserve or self.after.get(token, 0) > time.monotonic():
                 return False
             self.calls += 1
             return True
 
     def tick(self, submit, notified=False, resolve=None):
+        self.revisions.clear()
+        try:
+            self._tick(submit, notified, resolve)
+        finally:
+            self.revisions.clear()
+
+    def _tick(self, submit, notified, resolve):
         with self.lock:
             if not notified:
                 self.calls = 0
                 self.remaining = MAX_JOBS
+
+        denied = set()
+
+        def enqueue(identity, pair, scope):
+            token, key, paths = identity
+            if (token, None) in denied or (token, key) in denied:
+                return True
+            if self.remaining <= 0:
+                return False
+            if self.after.get(token, 0) > time.monotonic():
+                return True
+            state = submit(token, dict(fileKey=key, paths=paths, fromVersion=pair[0],
+                                       toVersion=pair[1], nodeIds=scope))
+            if state == "queued":
+                self.remaining -= 1
+            return state != "busy"
+
         work = []
-        for k, ids in self.active():
+        active = self.active()
+        if active and not notified:
+            # History and two revision probes can consume most of a window.
+            # Rotate the active list so a cold lower-ranked pair gets a turn.
+            start = self.rotation % len(active)
+            active = active[start:] + active[:start]
+            self.rotation = start + 1
+        for k, ids in active:
             token, key, paths = k
+            if (token, None) in denied or (token, key) in denied:
+                continue
             with self.lock:
                 if notified and (
                     not self.heads.get(k) or self.heads[k] == self.checked.get(k)
                 ):
                     continue
                 hint = self.heads.get(k)
-            if not self.charge(token):
+            if not self.charge(token, reserve=2):
                 continue
             try:
                 versions = latest(key, token)
                 targets = pairs(versions)
                 with self.lock:
                     self.checked[k] = hint
-                if targets and resolve:
+                if not targets:
+                    continue
+                if resolve:
                     ids = resolve(k, targets[0], ids)[:MAX_PAGES]
-                work.append((k, targets, ids))
             except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403) and self._on_denied:
+                    # Outside self.lock. Skip previously observed scopes for this tick.
+                    denied.add((token, None if exc.code == 401 else key))
+                    self._on_denied(token, key, exc.code)
                 if exc.code == 429:
                     self.backoff(token, exc.headers.get("Retry-After"))
                 print("warm history HTTP", exc.code, flush=True)
             except Exception as exc:  # noqa: BLE001 - isolate background work and log types only
                 print("warm history", type(exc).__name__, flush=True)
-        # Share the first pair across files before optional earlier baselines.
+            else:
+                # Probe the newest pair before spending the window on more
+                # histories. Even two /nodes fallbacks leave two downloads.
+                if not enqueue(k, targets[0], []):
+                    break
+                work.append((k, targets, ids))
+
+        # A later file can exhaust its probe budget. Already-probed scopes
+        # can still use this tick's observations without additional calls.
         for index in range(2):
-            for page in range(MAX_PAGES + 1):
-                for (token, key, paths), targets, ids in work:
-                    if (
-                        index >= len(targets)
-                        or self.after.get(token, 0) > time.monotonic()
-                    ):
-                        continue
-                    a, b = targets[index]
-                    if page <= len(ids):
+            for page in range(1 if index == 0 else 0, MAX_PAGES + 1):
+                for k, targets, ids in work:
+                    if index < len(targets) and page <= len(ids):
                         scope = [ids[page - 1]] if page else []
-                        if self.remaining <= 0:
+                        if not enqueue(k, targets[index], scope):
                             return
-                        state = submit(
-                            token,
-                            {
-                                "fileKey": key,
-                                "paths": paths,
-                                "fromVersion": a,
-                                "toVersion": b,
-                                "nodeIds": scope,
-                            },
-                        )
-                        if state == "busy":
-                            return
-                        if state == "queued":
-                            self.remaining -= 1
 
     def run(self, submit, resolve=None):
         deadline = time.monotonic()
