@@ -1,10 +1,11 @@
 {
-  "base": "a2571173abb7b27c3d8ed09388c368c6e4fda5ae",
+  "base": "f462dfa1497b1535f7346f88d08934a8c7f38c71",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.6.1",
-  "version": "1.7.0",
+  "old": "1.7.0",
+  "version": "1.8.0",
   "changesets": [
-    "diff-review-only"
+    "public-skills-directory",
+    "versioned-node-images"
   ],
   "bump": "minor",
   "images": [
