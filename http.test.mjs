@@ -38,6 +38,15 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
     const head = { state: "ready", version: "42", lastModified: "2026-01-01T00:00:00Z",
       latest: true, paths: false, name: "Fixture" };
     if (name === "design_head") return res.end(JSON.stringify(head));
+    if (name === "design_tree" && args.depth <= 2) {
+      const root = { id: "1:2", type: "FRAME", clipsContent: false, name: "Root", layoutMode: "VERTICAL" };
+      const row = { id: "2:3", type: "FRAME", clipsContent: false, name: "Row", layoutMode: "HORIZONTAL",
+        primaryAxisAlignItems: "CENTER", counterAxisAlignItems: "MAX" };
+      if (args.depth >= 1) root.children = [row];
+      if (args.depth >= 2) row.children = [{ id: "3:4", type: "TEXT", name: "Label",
+        characters: "Nested", layoutSizingHorizontal: "FILL", layoutSizingVertical: "FILL" }];
+      return res.end(JSON.stringify({ ...head, cacheHit: true, data: { document: root } }));
+    }
     if (name === "design_tree") return res.end(JSON.stringify({ ...head, cacheHit: true,
       data: { document: { id: "1:2", type: "TEXT", name: "Label", characters: "fixture text" } } }));
     res.end(JSON.stringify({state:"ready",view:args.view,total:0,nextOffset:null}));
@@ -172,4 +181,21 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   assert.deepEqual(calls.map(c => c[0]).sort(), ["design_head","design_tree","figma_compare_result"]);
   assert.ok(calls.every(c => c[2] === "fixture-key"));
   assert.deepEqual(calls.find(c => c[0] === compare.name)[1], compare.arguments);
+
+  for (const depth of [1, 0, 2]) {
+    const result = await compat.callTool({ ...design, arguments: { ...design.arguments, depth } });
+    assert.ok(!result.isError, result.content[0].text);
+    const { nodes: [root], globalVars } = JSON.parse(result.content[0].text);
+    assert.equal(root.name, "Root");
+    if (depth === 0) {
+      assert.equal(root.children, undefined);
+      continue;
+    }
+    const [row] = root.children;
+    const layout = globalVars.styles[row.layout];
+    assert.equal(layout.justifyContent, depth === 1 ? "center" : "stretch");
+    assert.equal(layout.alignItems, depth === 1 ? "flex-end" : "stretch");
+    if (depth === 1) assert.equal(row.children, undefined);
+    else assert.equal(row.children[0].text, "Nested");
+  }
 });

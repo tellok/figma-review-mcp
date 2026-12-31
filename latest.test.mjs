@@ -373,3 +373,20 @@ test('current node formats, unsafe URLs and invalid input', async () => {
   for (const bad of [{version:''},{version:123},{version:'latest'},{ids:[]},{ids:'bad'},{ids:Array(33).fill('1:2')},{x:0},{scale:0},{scale:5},{format:'gif'},{fileKey:'../'}])
     await assert.rejects(exportImages({...pinned,...bad},'test', async ()=>assert.fail()), {name:'ZodError'});
 });
+
+import {buildSimplifiedLayout} from './dist/src/compat/transformers/layout.js';
+
+test('auto layout only infers stretch from supplied children', () => {
+    for (const layoutMode of ['HORIZONTAL', 'VERTICAL']) {
+        const frame = {type:'FRAME', clipsContent:false, layoutMode, primaryAxisAlignItems:'CENTER', counterAxisAlignItems:'MAX'};
+        for (const node of [frame, {...frame, children:[]}]) {
+            const layout = buildSimplifiedLayout(node);
+            assert.equal(layout.justifyContent, 'center');
+            assert.equal(layout.alignItems, 'flex-end');
+        }
+        const fill = {type:'TEXT', layoutSizingHorizontal:'FILL', layoutSizingVertical:'FILL'};
+        const layout = buildSimplifiedLayout({...frame, children:[fill]});
+        assert.equal(layout.justifyContent, 'stretch');
+        assert.equal(layout.alignItems, 'stretch');
+    }
+});

@@ -164,13 +164,15 @@ function buildSimplifiedFrameValues(n: FigmaDocumentNode): SimplifiedLayout | { 
   }
 
   // TODO: convertAlign should be two functions, one for justifyContent and one for alignItems
+  // Depth-limited responses omit children at the boundary. Only infer stretch from known children.
+  const children = n.children ?? [];
   frameValues.justifyContent = convertAlign(n.primaryAxisAlignItems ?? "MIN", {
-    children: n.children,
+    children,
     axis: "primary",
     mode: frameValues.mode,
   });
   frameValues.alignItems = convertAlign(n.counterAxisAlignItems ?? "MIN", {
-    children: n.children,
+    children,
     axis: "counter",
     mode: frameValues.mode,
   });
