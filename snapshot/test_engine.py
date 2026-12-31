@@ -2203,6 +2203,10 @@ engine.upgrade_version_dir(Path({json.dumps(str(sk101))}), base_dir=Path({json.d
                         )
                         if ex["rows"] != total_changes:
                             raise AssertionError("bad export ticket")
+                        # Release each test ticket so loop speed cannot exhaust the shared pool.
+                        _, exported_path = service.tickets.pop(ex["ticket"])
+                        if exported_path != job_gz:
+                            raise AssertionError("wrong export target")
             except Exception as exc:  # noqa: BLE001
                 reader_errors.append(f"reader-{idx}: {exc!r}")
 
