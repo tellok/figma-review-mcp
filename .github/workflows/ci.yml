@@ -139,6 +139,7 @@ jobs:
             --iterations "$ROUNDS" \
             --max-retest-rounds 2 \
             --ab-base "$BASE_REF" \
+            --relative-gate \
             --json-out perf-artifacts/perf-report.json \
             --csv-out perf-artifacts/perf-report.csv \
             --markdown-out perf-artifacts/perf-summary.md \
