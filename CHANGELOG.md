@@ -1,5 +1,11 @@
 # @tellok/figma-review-mcp
 
+## 1.8.3
+
+### Patch Changes
+
+- 61ded28: Simplify the performance gate to a single standard same-runner ABBA mode across all 20 metrics, removing the redundant `--scale`, `--strict`, and `--relative-gate` flags and `quick` budgets.
+
 ## 1.8.2
 
 ### Patch Changes

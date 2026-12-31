@@ -1,10 +1,10 @@
 {
-  "base": "29cf4d7fab6bc744db6d60a901846b14a0ec7608",
+  "base": "ca5918ff6aea4f98b276ccf4d2b3d0df09344857",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.8.1",
-  "version": "1.8.2",
+  "old": "1.8.2",
+  "version": "1.8.3",
   "changesets": [
-    "figma-snapshot-revisions"
+    "single-mode-perf-gate"
   ],
   "bump": "patch",
   "images": [
