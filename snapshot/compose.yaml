@@ -2,7 +2,7 @@ name: figma-snapshots
 services:
   figma-review-mcp:
     container_name: figma-review-mcp
-    image: local/figma-review-mcp:1.8.1
+    image: local/figma-review-mcp:1.8.2
     pull_policy: never
     restart: unless-stopped
     stop_grace_period: 35s
