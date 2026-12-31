@@ -15,7 +15,7 @@ const uri = base + "SKILL.md";
 const paths = ["SKILL.md", "checklist.py"] as const;
 const files = paths.map(path => {
   const source = name + "/" + path;
-  const text = readFileSync(new URL("../../.agents/skills/" + source, import.meta.url), "utf8");
+  const text = readFileSync(new URL("../../SKILLS/" + source, import.meta.url), "utf8");
   if (!text.trim()) throw Error("Empty skill file: " + source);
   const resource = {
     uri: base + path, name: path, size: Buffer.byteLength(text),

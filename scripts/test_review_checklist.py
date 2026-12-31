@@ -8,7 +8,7 @@ from pathlib import Path
 
 class ReviewChecklist(unittest.TestCase):
     def test_resume_and_reconcile(self):
-        script = Path(__file__).resolve().parents[1] / ".agents/skills/figma-diff-review/checklist.py"
+        script = Path(__file__).resolve().parents[1] / "SKILLS/figma-diff-review/checklist.py"
         with tempfile.TemporaryDirectory() as tmp:
             def run(*args, data="", ok=True):
                 result = subprocess.run([sys.executable, script, Path(tmp) / "review.db", *args],

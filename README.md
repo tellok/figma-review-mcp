@@ -4,7 +4,7 @@ Standalone read-only MCP server using the official TypeScript MCP SDK and the [F
 
 ## Run
 
-Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `figma_get_comments` and `figma_get_file_versions` read metadata directly. All three design tools require the matching resident worker and SNAPSHOT_SOCKET. If the socket or cache is unavailable they return an error without contacting Figma from the adapter.
+Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `figma_get_comments` and `figma_get_file_versions` read metadata directly. The three document readers require the matching resident worker and SNAPSHOT_SOCKET. If the socket or cache is unavailable they return an error without contacting Figma from the adapter.
 
 The [deployment guide](snapshot/README.md#install) uses a single image containing Node, Python and the Go scanner. Node starts and supervises the worker. On an ARM64 Mac with Docker Desktop and jq, run `sh ops/build.sh` from the repository root to build and smoke-test it. Transfer one image with docker save/load. Keep the existing cache, registry and gateway allowlist for `figma-review`.
 
@@ -14,7 +14,7 @@ Set `MCP_TRANSPORT=http` to listen only on `127.0.0.1:18283`. Mount the bearer t
 
 | Path | Access | Result |
 | --- | --- | --- |
-| POST /mcp | Bearer | Eleven tools including figma_get_skill_guide, plus native Skills and resources |
+| POST /mcp | Bearer | Twelve tools including figma_export_node_images and figma_get_skill_guide, plus native Skills and resources |
 | POST /compat | Bearer | Only get_figma_data |
 | GET /live | No bearer required | Process liveness only, no upstream request or credential check |
 
@@ -22,9 +22,21 @@ Use the exact Host header `127.0.0.1:18283` and omit Origin on every route. Both
 
 Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. That mode uses FIGMA_API_KEY, exposes snapshot tools when SNAPSHOT_SOCKET is set and opens no HTTP port.
 
+## Export node images
+
+Call `figma_export_node_images` on /mcp or stdio. It uses Figma REST directly and requires no browser or snapshot worker.
+
+```json
+{"fileKey":"Example","version":"9007199254740993","ids":["1:2","3:4"],"format":"PNG","scale":1,"use_absolute_bounds":false}
+```
+
+Use one ID, a comma-separated string or an array of up to 32 IDs. The tool normalizes URL-style IDs and returns one entry per distinct ID in request order. Each entry in `results` contains `id` and either a private HTTPS `url` (expires after 30 days) or an `error`. Keep signed URLs out of logs. Formats are PNG (default), JPG, SVG and PDF. Scale ranges from 0.01 to 4. Figma may downscale above 32 megapixels. Absolute bounds use the node dimensions. To crop an arbitrary rectangle, download the rendered image and crop locally.
+
+Omit version for current content. For a historical render, pass an exact numeric string. The tool verifies the version and node membership via the nodes endpoint, then sends the same version to GET /v1/images/{fileKey}. It never retries against current content. Figma normally omits the render version in its response, so `requestedVersion` describes the request. For a node known to change visually, run `npm run build` and then `node scripts/check-image-versions.mjs FILE_KEY NODE_ID OLD_VERSION NEW_VERSION` with FIGMA_API_KEY set. The check downloads both PNGs without credentials and compares their hashes. Identical bytes are inconclusive.
+
 ## Bundled Figma Skill
 
-The image bundles only [figma-diff-review](.agents/skills/figma-diff-review/SKILL.md) and its local SQLite checklist. Start with a module overview, scan compact rows, and fetch details for selected changes. Keep project-specific implementation and visual acceptance policies in your own workspace.
+The root-level `SKILLS/` directory contains the public Skills served by this MCP server. The image bundles only [figma-diff-review](SKILLS/figma-diff-review/SKILL.md) and its local SQLite checklist. Start with a module overview, scan compact rows, and fetch details for selected changes. Keep project-specific implementation and visual acceptance policies in your own workspace.
 
 On /mcp and stdio, discover `io.modelcontextprotocol/skills` during initialization. Use `skills/list` then `skills/get` with the returned `uri`. Read each file using `resources/read` with its exact URI from `resources/list`. The main URI is `skill://figma-review/figma-diff-review/SKILL.md`. The server returns text and never executes a client script.
 
@@ -92,7 +104,7 @@ Example arguments for a synthetic comparison follow. Use a real file key and ver
 * **detail** requires 1–32 exact changed node IDs in `changeIds`. This selects rows within the original comparison. The independent `nodeIds` parameter changes the comparison scope. Results preserve first-requested order, deduplicate IDs and report missingChangeIds. Each row contains the original before/after summaries and modified field pairs in old/new order. Absent sides are null. The comparison stores previews and hashes for large values. Read pinned file nodes for raw values.
 * In all three views `totalChanges` is the comparison-wide change count within `scope`, and `coverage` counts old and new nodes examined. `total` counts groups, changes or matched IDs for the selected view. `returned` counts this page only. Use the returned `nextOffset` until null, keeping view and selection fixed. The default limit is 10 and maximum 50. A page may stop early to stay within approximately 48 KB. A single oversized row is shortened with `rowTruncated: true` so paging can advance. Use export to recover the original comparison row.
 
-A diff excludes unchanged triggers. The optional [repository review workflow](.agents/skills/figma-diff-review/SKILL.md) uses a private local checklist to resume imports, reconcile group counts and record checks of related screens and entry points across sessions.
+A diff excludes unchanged triggers. The optional [repository review workflow](SKILLS/figma-diff-review/SKILL.md) uses a private local checklist to resume imports, reconcile group counts and record checks of related screens and entry points across sessions.
 
 ## Benchmark
 

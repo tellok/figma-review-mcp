@@ -1,3 +1,4 @@
+import { imageTool, exportImages } from "./src/images.js";
 import { capabilities, guide, hint, readGuide, registerSkills } from "./src/skills.js";
 import { dataTool, getData } from "./src/data.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -55,6 +56,7 @@ const catalog = [
   })),
   ...snapshotTools,
   dataTool,
+  imageTool,
   guide,
 ];
 async function metadata(name: string, args: unknown, apiKey: string) {
@@ -118,7 +120,8 @@ function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
       if (name === dataTool.name) return getData(args, apiKey);
       if (name === "figma_get_file" || name === "figma_get_file_nodes")
         return getData(routes[name][2].strict().parse(args), apiKey, name);
-      const result = Object.hasOwn(routes, name)
+      const result = name === imageTool.name ? await exportImages(args, apiKey)
+        : Object.hasOwn(routes, name)
         ? await metadata(name, args, apiKey)
         : await snapshotRequest(name, args, apiKey);
       return { content: [{ type: "text", text: JSON.stringify(result) }] };

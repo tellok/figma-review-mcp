@@ -313,3 +313,63 @@ test('quick comparison views preserve scope and forward exact change IDs separat
     }
     assert.equal(calls.length,6);
 });
+
+import { exportImages } from './dist/src/images.js';
+
+const pinned = {fileKey:'Example', version:'9007199254740993', ids:'1:2'};
+test('historical renders pin both requests, preserve IDs and report partial failures', async () => {
+  for (const version of [pinned.version, '9007199254740994']) {
+    const paths = [];
+    const url = 'https://example.org/' + version;
+    const args = {...pinned, version, ids:['1-2','1:2','3:4','5:6','7:8'], scale:2, format:'SVG', use_absolute_bounds:true};
+    const result = await exportImages(args, 'test', async (u, opts) => {
+      paths.push(u.pathname);
+      assert.equal(u.origin, 'https://api.figma.com');
+      assert.equal(opts.redirect, 'error');
+      assert.equal(opts.headers['X-Figma-Token'], 'test');
+      assert.equal(u.searchParams.get('version'), version);
+      if (paths.length === 1) {
+        assert.equal(u.searchParams.get('ids'), '1:2,3:4,5:6,7:8');
+        const nodes = Object.fromEntries(['1:2','3:4','5:6'].map(id=>[id,{document:{id}}]));
+        return Response.json({version,nodes});
+      }
+      assert.deepEqual(Object.fromEntries(u.searchParams), {version,ids:'1:2,3:4,5:6',scale:'2',format:'svg',use_absolute_bounds:'true'});
+      return Response.json({images:{'1:2':url,'3:4':null,'7:8':url}});
+    });
+    assert.deepEqual(paths, ['/v1/files/Example/nodes','/v1/images/Example']);
+    assert.deepEqual(result.results[0], {id:'1:2',url});
+    assert.deepEqual(result.results.slice(1).map(r=>r.id), ['3:4','5:6','7:8']);
+    assert.ok(result.results.slice(1).every(r=>r.error && !r.url));
+  }
+});
+
+test('never retry historical requests against current content', async () => {
+  for (const version of [undefined, '9007199254740992']) {
+    let calls = 0;
+    await assert.rejects(exportImages(pinned, 'test', async () => {
+      calls++;
+      return Response.json({version,nodes:{}});
+    }), /verify requested/);
+    assert.equal(calls,1);
+  }
+  const meta = {version:pinned.version,nodes:{'1:2':{document:{id:'1:2'}}}};
+  let calls = 0;
+  await assert.rejects(exportImages(pinned,'test',async () =>
+    Response.json(++calls === 1 ? meta : {version:'1',images:{}})), /mismatch/);
+  assert.equal(calls,2);
+  await assert.rejects(exportImages(pinned,'test',async () =>
+    new Response('private', {status:429,headers:{'retry-after':'12'}})), /^Error: Figma HTTP 429 retry-after 12$/);
+});
+
+test('current node formats, unsafe URLs and invalid input', async () => {
+  for (const format of [undefined,'JPG','pdf']) {
+    const result = await exportImages({fileKey:'Example',ids:'1:2,I1:3;2:4',format},'test',async u=>{
+      assert.deepEqual(Object.fromEntries(u.searchParams), {ids:'1:2,I1:3;2:4',format:format?.toLowerCase()??'png',scale:'1',use_absolute_bounds:'false'});
+      return Response.json({images:{'1:2':'javascript:bad','I1:3;2:4':'https://example.org/a'}});
+    });
+    assert.ok(result.results[0].error);
+    assert.ok(result.results[1].url);
+  }
+  for (const bad of [{version:''},{version:123},{version:'latest'},{ids:[]},{ids:'bad'},{ids:Array(33).fill('1:2')},{x:0},{scale:0},{scale:5},{format:'gif'},{fileKey:'../'}])
+    await assert.rejects(exportImages({...pinned,...bad},'test', async ()=>assert.fail()), {name:'ZodError'});
+});
