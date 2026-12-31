@@ -27,7 +27,7 @@ echo '{"version":"1","document":{"id":"0","type":"DOCUMENT","children":[]}}' |
   "${run[@]}" --rm -i "$image" /app/figscan | tail -1 | jq -e '.version=="1"'
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
   "${run[@]}" --rm -i --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -e FIGMA_API_KEY=fixture "$image" |
-  jq -se 'length==1 and (.[0].result.tools | length==12 and any(.[]; .name=="get_figma_data") and any(.[]; .name=="figma_get_skill_guide"))'
+  jq -se 'length==1 and (.[0].result.tools | length==13 and any(.[]; .name=="get_figma_data") and any(.[]; .name=="figma_get_skill_guide"))'
 
 cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" -e MCP_TRANSPORT=http "$image")
 probe() {
@@ -61,7 +61,7 @@ def rpc(path, method, params):
 expected = set("""
 figma_get_file figma_get_file_nodes figma_get_file_versions figma_get_comments
 figma_prepare_snapshot figma_get_snapshot_info figma_compare_versions figma_compare_result
-figma_read_nodes figma_download_snapshot figma_get_skill_guide
+figma_read_nodes figma_download_snapshot figma_get_skill_guide figma_export_node_images
 """.split())
 tools = rpc("/mcp", "tools/list", {})["tools"]
 assert len(tools) == len(expected) and {t["name"] for t in tools} == expected

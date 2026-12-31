@@ -4,7 +4,7 @@ Standalone read-only MCP server using the official TypeScript MCP SDK and the [F
 
 ## Run
 
-Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `figma_get_comments` and `figma_get_file_versions` read metadata directly. All three design tools require the matching resident worker and SNAPSHOT_SOCKET. If the socket or cache is unavailable they return an error without contacting Figma from the adapter.
+Use Node 24. Run `npm ci && npm test` and set `FIGMA_API_KEY` for stdio. Only `figma_get_comments` and `figma_get_file_versions` read metadata directly. The three document readers require the matching resident worker and SNAPSHOT_SOCKET. If the socket or cache is unavailable they return an error without contacting Figma from the adapter.
 
 The [deployment guide](snapshot/README.md#install) uses a single image containing Node, Python and the Go scanner. Node starts and supervises the worker. On an ARM64 Mac with Docker Desktop and jq, run `sh ops/build.sh` from the repository root to build and smoke-test it. Transfer one image with docker save/load. Keep the existing cache, registry and gateway allowlist for `figma-review`.
 
@@ -14,13 +14,25 @@ Set `MCP_TRANSPORT=http` to listen only on `127.0.0.1:18283`. Mount the bearer t
 
 | Path | Access | Result |
 | --- | --- | --- |
-| POST /mcp | Bearer | Eleven tools including figma_get_skill_guide, plus native Skills and resources |
+| POST /mcp | Bearer | Twelve tools including figma_export_node_images and figma_get_skill_guide, plus native Skills and resources |
 | POST /compat | Bearer | Only get_figma_data |
 | GET /live | No bearer required | Process liveness only, no upstream request or credential check |
 
 Use the exact Host header `127.0.0.1:18283` and omit Origin on every route. Both MCP routes require `Authorization: Bearer <token>`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Requests are stateless, with JSON responses and a 64 KiB request limit. Standalone GET event streams and session deletion return 405. Both tools/list and tools/call enforce the path's catalog. Do not expose the listener on a public interface. A container client must share the adapter's loopback network namespace. The HTTP process never launches a stdio child.
 
 Omit MCP_TRANSPORT or set it to `stdio` for the original single stdio catalog. That mode uses FIGMA_API_KEY, exposes snapshot tools when SNAPSHOT_SOCKET is set and opens no HTTP port.
+
+## Export node images
+
+Call `figma_export_node_images` on /mcp or stdio. It uses Figma REST directly and requires no browser or snapshot worker.
+
+```json
+{"fileKey":"Example","version":"9007199254740993","ids":["1:2","3:4"],"format":"PNG","scale":1,"use_absolute_bounds":false}
+```
+
+Use one ID, a comma-separated string or an array of up to 32 IDs. The tool normalizes URL-style IDs and returns one entry per distinct ID in request order. Each entry in `results` contains `id` and either a private HTTPS `url` (expires after 30 days) or an `error`. Keep signed URLs out of logs. Formats are PNG (default), JPG, SVG and PDF. Scale ranges from 0.01 to 4. Figma may downscale above 32 megapixels. Absolute bounds use the node dimensions. To crop an arbitrary rectangle, download the rendered image and crop locally.
+
+Omit version for current content. For a historical render, pass an exact numeric string. The tool verifies the version and node membership via the nodes endpoint, then sends the same version to GET /v1/images/{fileKey}. It never retries against current content. Figma normally omits the render version in its response, so `requestedVersion` describes the request. For a node known to change visually, run `npm run build` and then `node scripts/check-image-versions.mjs FILE_KEY NODE_ID OLD_VERSION NEW_VERSION` with FIGMA_API_KEY set. The check downloads both PNGs without credentials and compares their hashes. Identical bytes are inconclusive.
 
 ## Bundled Figma Skill
 

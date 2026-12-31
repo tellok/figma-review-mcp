@@ -106,7 +106,9 @@ test("native Streamable HTTP with two isolated catalogs and a shared worker", {t
   }
   const [main, compat] = await Promise.all([connect("/mcp"), connect("/compat")]);
   const [primary, legacy] = await Promise.all([main.listTools(), compat.listTools()]);
-  assert.equal(primary.tools.length, 11);
+  assert.equal(primary.tools.length, 12);
+  assert.ok(primary.tools.some(t => t.name === "figma_export_node_images"));
+  await assert.rejects(compat.callTool({name:"figma_export_node_images",arguments:{}}), /Unknown tool/);
   assert.ok(primary.tools.every(t => t.name !== "get_figma_data" && t.annotations.readOnlyHint));
   assert.deepEqual(legacy.tools.map(t => t.name), ["get_figma_data"]);
   const skillName = "figma-diff-review";
