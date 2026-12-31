@@ -1,13 +1,12 @@
 {
-  "base": "f462dfa1497b1535f7346f88d08934a8c7f38c71",
+  "base": "2c1c914fa66647ab800cb7ef35142c9560a44d53",
   "package": "@tellok/figma-review-mcp",
-  "old": "1.7.0",
-  "version": "1.8.0",
+  "old": "1.8.0",
+  "version": "1.8.1",
   "changesets": [
-    "public-skills-directory",
-    "versioned-node-images"
+    "truncated-auto-layout"
   ],
-  "bump": "minor",
+  "bump": "patch",
   "images": [
     "ghcr.io/tellok/figma-review-mcp"
   ]
