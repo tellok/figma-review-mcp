@@ -107,7 +107,7 @@ function createMcpServer(endpoint: Endpoint | "stdio", apiKey: string) {
     .filter(t => endpoint === "/compat" ? t.name === dataTool.name : t.name !== dataTool.name)
     .map(t => ({ ...t, annotations: t.name === guide.name ? guide.annotations : { readOnlyHint: true } }));
   const server = new Server(
-    { name: "figma-review", version: "1.8.1" },
+    { name: "figma-review", version: "1.8.2" },
     endpoint === "/compat" ? { capabilities: { tools: {} } } : { capabilities, instructions: hint },
   );
   if (endpoint !== "/compat") registerSkills(server);
