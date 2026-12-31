@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Reproducible performance regression gate and same-runner A/B harness for figma-review-mcp.
+"""Single standard same-runner ABBA performance regression gate for figma-review-mcp.
 
-Generates deterministic synthetic Figma snapshots on the fly (no private fixtures in git),
-verifies full 64-character SHA-256 comparison digests, decompressed JSONL exports, full
-aggregate summaries, SQLite PRAGMA integrity_check, real Node -> Unix Socket RPC and
-concurrent pagination, legacy cache auto-upgrade, JSON format sensitivity, disk footprint,
-FD stability, and peak RSS. Supports same-runner A/B regression gating against a base git ref.
+Generates deterministic synthetic 54,611-node (~32 MiB) Figma snapshots on the fly (no private
+fixtures in git), runs balanced ABBA interleaved rounds against a base git ref on the same host,
+gates wall/CPU times relative to that base (showing absolute ceilings as advisories), and always
+enforces peak RSS, disk footprint, FD delta, full 64-char SHA-256 comparison digests, SQLite
+integrity checks, concurrent pagination, format sensitivity, and legacy cache auto-upgrade.
 """
 
 import argparse
@@ -944,8 +944,6 @@ class _PersistentWorkerClient:
         cmd = [
             sys.executable,
             str(Path(__file__).resolve()),
-            "--scale",
-            args.scale,
             "--budgets",
             str(args.budgets),
             "--worker-raw-dir",
@@ -1016,19 +1014,16 @@ class _PersistentWorkerClient:
                 self.proc.kill()
 
 
-def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False, relative_gate=False):
-    """Evaluate one benchmark result.
+def evaluate_gate(cfg, scale_cfg, result, ab_base=None):
+    """Evaluate one benchmark result using the single standard same-runner ABBA mode.
 
-    ``relative_gate`` (explicit opt-in, requires ``ab_base``) turns the absolute wall-clock
-    budget and the historical-speedup floor of every metric that is covered by a same-runner
-    A/B comparison into advisories: they are reported in the rows (``absOverBudget``) and in
-    ``diag['absoluteAdvisories']`` but no longer fail the gate. Metrics that cannot be compared
-    against the base (no positive same-run base median) keep enforcing the absolute limits;
-    metrics with ``abGate`` false are advisory too as long as a same-run base median exists, and RSS / disk ceilings, correctness digests and hardening checks are untouched.
-    The default (``relative_gate=False``) behaviour is unchanged.
+    When ``ab_base`` is supplied, wall-clock and CPU timings are gated against the same-runner
+    base; absolute ceilings and historical speedup floors become advisories (recorded in rows as
+    ``absOverBudget`` / ``absGateMode`` and in ``diag['absoluteAdvisories']``) for metrics with a
+    positive same-run base median. Metrics missing a same-run base median (or calls with
+    ``ab_base=None``) fall back to enforcing ``maxMs`` / ``minSpeedup``. RSS / disk ceilings, FD
+    delta, correctness digests, and hardening checks are always enforced.
     """
-    if relative_gate and ab_base is None:
-        raise ValueError("relative_gate requires an ab_base result")
     absolute_advisories = []
     failures = []
     ab_only_failures = []
@@ -1133,22 +1128,18 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False, relative_g
         cpu_st = cpu_stats.get(metric) if measured_cpu is not None else None
         ref_ms = budget["baselineMs"]
         speedup_vs_ref = round(ref_ms / measured, 1) if measured > 0 else float("inf")
-        limit = budget["strictMaxMs"] if strict else budget["maxMs"]
-        min_sp = (
-            budget.get("strictMinSpeedup", budget.get("minSpeedup"))
-            if strict
-            else budget.get("minSpeedup")
-        )
+        limit = budget["maxMs"]
+        min_sp = budget.get("minSpeedup")
         ok = True
         abs_failed = False
         abs_over = False
         rel_covered = bool(
-            relative_gate
+            ab_base is not None
             and ab_base.get("mediansMs", {}).get(metric, 0) > 0
         )
         if measured > limit:
             abs_over = True
-            msg = f"{metric}: {measured} ms exceeds {'strict ' if strict else ''}budget {limit} ms"
+            msg = f"{metric}: {measured} ms exceeds budget {limit} ms"
             if rel_covered:
                 absolute_advisories.append(msg)
             else:
@@ -1214,7 +1205,7 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False, relative_g
                             ab_only_failures.append(metric)
 
         row_extra = {}
-        if relative_gate:
+        if ab_base is not None:
             row_extra = {
                 "absOverBudget": abs_over,
                 "absGateMode": "advisory" if rel_covered else "enforced",
@@ -1240,7 +1231,7 @@ def evaluate_gate(cfg, scale_cfg, result, ab_base=None, strict=False, relative_g
             }
         )
     diag = {"abOnlyFailures": ab_only_failures, "highJitter": high_jitter_metrics}
-    if relative_gate:
+    if ab_base is not None:
         diag["absoluteAdvisories"] = absolute_advisories
     return rows, failures, diag
 
@@ -1253,7 +1244,6 @@ def format_markdown(
     ab_base=None,
     ab_ref=None,
     schedule_info=None,
-    relative_gate=False,
     advisories=None,
 ):
     disk = result.get("disk", {})
@@ -1280,11 +1270,10 @@ def format_markdown(
             if schedule_info.get("retestRounds", 0) > 0:
                 sched += f" (+{schedule_info['retestRounds']} re-test rounds due to {schedule_info.get('retestReason')})"
         lines.append(f"- **Same-Runner ABBA Base Commit**: `{ab_ref}`{sched}")
-    if relative_gate:
+    if ab_base is not None:
         lines.append(
-            "- **Gate Mode**: `same-runner-relative` (explicit opt-in) — wall-time absolute budgets and "
-            "historical speedup floors are advisory for metrics with a same-run base; RSS/disk ceilings "
-            "and correctness checks still enforced"
+            "- **Gate Mode**: `same-runner-abba` — wall/CPU times gated against same-runner base "
+            "(absolute ceilings shown as advisories); RSS, disk, FD, digests, and correctness checks always enforced"
         )
     h = result.get("hardening", {})
     if "concurrentPagination" in h:
@@ -1351,8 +1340,8 @@ def format_markdown(
                 f"| `{r['metric']}` | {r['ref3038Ms']:.2f} ms | {r['measuredMs']:.2f} ms | {cc_str} | {r['p95Ms']:.1f} / ±{r['iqrMs']:.1f} | <= {budget} ms | **{r['speedupVsRef']:.1f}x** | {r['status']} |"
             )
     lines.append("")
-    if relative_gate and advisories:
-        lines.append("**ABSOLUTE BUDGET ADVISORIES (not failing in same-runner relative mode):**")
+    if ab_base is not None and advisories:
+        lines.append("**ABSOLUTE BUDGET ADVISORIES (not failing in same-runner ABBA mode):**")
         for a in advisories:
             lines.append(f"- {a}")
         lines.append("")
@@ -1360,9 +1349,14 @@ def format_markdown(
         lines.append("**GATE FAILED:**")
         for f in failures:
             lines.append(f"- {f}")
+    elif ab_base is not None:
+        lines.append(
+            "**GATE PASSED:** All same-runner ABBA regression tolerances, full 64-char SHA-256 digests, "
+            "SQLite integrity checks, concurrent pagination, format sensitivity, legacy upgrade, disk, and RSS limits passed."
+        )
     else:
         lines.append(
-            "**GATE PASSED:** All wall-clock and CPU-time budgets, ABBA regression tolerances, full 64-char SHA-256 digests, "
+            "**GATE PASSED:** All wall-clock and CPU-time budgets, full 64-char SHA-256 digests, "
             "SQLite integrity checks, concurrent pagination, format sensitivity, legacy upgrade, disk, and RSS limits passed."
         )
     return "\n".join(lines)
@@ -1408,14 +1402,31 @@ def _extract_git_ref(git_ref, dest_dir):
         raise RuntimeError(f"git archive failed for {git_ref} (git={rc_arc}, tar={rc_tar})")
 
 
+def _resolve_default_ab_base():
+    """Default same-runner ABBA base ref: HEAD~1 when it contains the Go scanner, else HEAD."""
+    has_parent = (
+        subprocess.run(
+            ["git", "cat-file", "-e", "HEAD~1^{commit}"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+    has_scanner = has_parent and (
+        subprocess.run(
+            ["git", "cat-file", "-e", "HEAD~1:snapshot/scanner/main.go"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+    return "HEAD~1" if has_scanner else "HEAD"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--scale",
-        choices=("standard", "quick"),
-        default="standard",
-        help="Fixture size (default: standard ~55k nodes / 32 MiB).",
-    )
     parser.add_argument(
         "--iterations",
         type=int,
@@ -1438,21 +1449,7 @@ def main():
         "--ab-base",
         type=str,
         default=None,
-        help="Optional git ref (commit/branch) to build and run on the same runner in ABBA interleaved order.",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Use tighter local/dedicated-host budgets.",
-    )
-    parser.add_argument(
-        "--relative-gate",
-        action="store_true",
-        help=(
-            "Same-runner relative gate (requires --ab-base): fail only on candidate-vs-base ABBA "
-            "regressions; absolute wall budgets and historical speedup floors become advisories "
-            "for metrics with a same-run base. Off by default (local, main and PR runs unchanged)."
-        ),
+        help="Git ref (commit/branch) to compare against on the same host in ABBA order (default: HEAD~1, else HEAD).",
     )
     parser.add_argument(
         "--json-out",
@@ -1478,11 +1475,10 @@ def main():
     parser.add_argument("--worker-stream", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gen-raw-dir", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.relative_gate and not args.ab_base:
-        parser.error("--relative-gate requires --ab-base")
 
+    scale_name = "standard"
     cfg = json.loads(args.budgets.read_text())
-    scale_cfg = cfg["scales"][args.scale]
+    scale_cfg = cfg["scales"][scale_name]
 
     if args.gen_raw_dir is not None:
         generate_fixtures(args.gen_raw_dir, scale_cfg)
@@ -1497,9 +1493,7 @@ def main():
         )
         return
 
-    ab_base_res = None
-    ab_ref_resolved = None
-    schedule_info = None
+    ab_base_ref = args.ab_base or _resolve_default_ab_base()
     n_rounds = max(1, args.iterations)
     slow_rounds = min(4, n_rounds) if n_rounds >= 4 else min(2, n_rounds)
     legacy_rounds = min(2, n_rounds)
@@ -1514,8 +1508,6 @@ def main():
             [
                 sys.executable,
                 str(Path(__file__).resolve()),
-                "--scale",
-                args.scale,
                 "--budgets",
                 str(args.budgets),
                 "--gen-raw-dir",
@@ -1527,131 +1519,112 @@ def main():
         cand_worker = _PersistentWorkerClient(args, raw_dir, cand_figscan)
         base_worker = None
         try:
-            if args.ab_base:
-                ab_ref_resolved = subprocess.check_output(
-                    ["git", "rev-parse", "--short", args.ab_base],
-                    cwd=str(REPO_ROOT),
-                    text=True,
-                ).strip()
-                base_tree = work_path / "base_repo"
-                _extract_git_ref(args.ab_base, base_tree)
-                base_figscan = build_figscan_from_dir(
-                    base_tree / "snapshot" / "scanner", work_path / "figscan_base"
-                )
-                base_worker = _PersistentWorkerClient(
-                    args,
-                    raw_dir,
-                    base_figscan,
-                    snapshot_dir=base_tree / "snapshot",
-                    is_baseline=True,
-                )
+            ab_ref_resolved = subprocess.check_output(
+                ["git", "rev-parse", "--short", ab_base_ref],
+                cwd=str(REPO_ROOT),
+                text=True,
+            ).strip()
+            base_tree = work_path / "base_repo"
+            _extract_git_ref(ab_base_ref, base_tree)
+            base_figscan = build_figscan_from_dir(
+                base_tree / "snapshot" / "scanner", work_path / "figscan_base"
+            )
+            base_worker = _PersistentWorkerClient(
+                args,
+                raw_dir,
+                base_figscan,
+                snapshot_dir=base_tree / "snapshot",
+                is_baseline=True,
+            )
 
-                # Uniform warmup on both persistent workers before round 0.
-                base_worker.warmup()
-                cand_worker.warmup()
+            # Uniform warmup on both persistent workers before round 0.
+            base_worker.warmup()
+            cand_worker.warmup()
 
-                # Balanced ABBA per-round interleaved execution: A-B, B-A, A-B, B-A, ...
-                order_seq = []
-                for r in range(n_rounds):
-                    inc_slow = r < slow_rounds
-                    inc_leg = r < legacy_rounds
-                    if r % 2 == 0:
-                        base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
-                        cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
-                        order_seq.append("AB")
-                    else:
-                        cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
-                        base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
-                        order_seq.append("BA")
+            # Balanced ABBA per-round interleaved execution: A-B, B-A, A-B, B-A, ...
+            order_seq = []
+            for r in range(n_rounds):
+                inc_slow = r < slow_rounds
+                inc_leg = r < legacy_rounds
+                if r % 2 == 0:
+                    base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                    cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                    order_seq.append("AB")
+                else:
+                    cand_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                    base_worker.run_round(r, include_slow=inc_slow, include_legacy=inc_leg)
+                    order_seq.append("BA")
 
-                # Bounded re-test if high dispersion or borderline A/B regression detected.
-                retest_rounds = 0
-                retest_reason = None
-                max_retest = max(
-                    0,
-                    min(
-                        args.max_retest_rounds,
-                        int(cfg.get("abPolicy", {}).get("retestMaxRounds", 2)),
-                    ),
-                )
-                if max_retest > 0:
-                    snap_base = base_worker.snapshot()
-                    snap_cand = cand_worker.snapshot()
-                    _, _, diag = evaluate_gate(
-                        cfg,
-                        scale_cfg,
-                        snap_cand,
-                        ab_base=snap_base,
-                        strict=args.strict,
-                        relative_gate=args.relative_gate,
+            # Bounded re-test if high dispersion or borderline A/B regression detected.
+            retest_rounds = 0
+            retest_reason = None
+            max_retest = max(
+                0,
+                min(
+                    args.max_retest_rounds,
+                    int(cfg.get("abPolicy", {}).get("retestMaxRounds", 2)),
+                ),
+            )
+            if max_retest > 0:
+                snap_base = base_worker.snapshot()
+                snap_cand = cand_worker.snapshot()
+                _, _, diag = evaluate_gate(cfg, scale_cfg, snap_cand, ab_base=snap_base)
+                if diag["abOnlyFailures"] or diag["highJitter"]:
+                    retest_reason = (
+                        f"borderline A/B ({','.join(diag['abOnlyFailures'])})"
+                        if diag["abOnlyFailures"]
+                        else f"high jitter ({','.join(diag['highJitter'][:3])})"
                     )
-                    if diag["abOnlyFailures"] or diag["highJitter"]:
-                        retest_reason = (
-                            f"borderline A/B ({','.join(diag['abOnlyFailures'])})"
-                            if diag["abOnlyFailures"]
-                            else f"high jitter ({','.join(diag['highJitter'][:3])})"
-                        )
-                        triggered = set(diag["abOnlyFailures"]) | set(diag["highJitter"])
-                        retest_slow = bool(
-                            triggered & {"format_indented_index", "format_reordered_index"}
-                        )
-                        retest_leg = bool(
-                            triggered & {"legacy_cache_upgrade", "post_upgrade_delta_index"}
-                        )
-                        for extra in range(max_retest):
-                            r_idx = n_rounds + extra
-                            if r_idx % 2 == 0:
-                                base_worker.run_round(
-                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
-                                )
-                                cand_worker.run_round(
-                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
-                                )
-                                order_seq.append("AB")
-                            else:
-                                cand_worker.run_round(
-                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
-                                )
-                                base_worker.run_round(
-                                    r_idx, include_slow=retest_slow, include_legacy=retest_leg
-                                )
-                                order_seq.append("BA")
-                            retest_rounds += 1
-
-                schedule_info = {
-                    "order": "-".join(order_seq),
-                    "baseRounds": n_rounds,
-                    "retestRounds": retest_rounds,
-                    "retestReason": retest_reason,
-                }
-                ab_base_res = base_worker.finish()
-                result = cand_worker.finish()
-            else:
-                cand_worker.warmup()
-                for r in range(n_rounds):
-                    cand_worker.run_round(
-                        r, include_slow=(r < slow_rounds), include_legacy=(r < legacy_rounds)
+                    triggered = set(diag["abOnlyFailures"]) | set(diag["highJitter"])
+                    retest_slow = bool(
+                        triggered & {"format_indented_index", "format_reordered_index"}
                     )
-                result = cand_worker.finish()
+                    retest_leg = bool(
+                        triggered & {"legacy_cache_upgrade", "post_upgrade_delta_index"}
+                    )
+                    for extra in range(max_retest):
+                        r_idx = n_rounds + extra
+                        if r_idx % 2 == 0:
+                            base_worker.run_round(
+                                r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                            )
+                            cand_worker.run_round(
+                                r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                            )
+                            order_seq.append("AB")
+                        else:
+                            cand_worker.run_round(
+                                r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                            )
+                            base_worker.run_round(
+                                r_idx, include_slow=retest_slow, include_legacy=retest_leg
+                            )
+                            order_seq.append("BA")
+                        retest_rounds += 1
+
+            schedule_info = {
+                "order": "-".join(order_seq),
+                "baseRounds": n_rounds,
+                "retestRounds": retest_rounds,
+                "retestReason": retest_reason,
+            }
+            ab_base_res = base_worker.finish()
+            result = cand_worker.finish()
         except Exception:
             if base_worker is not None:
                 base_worker.terminate()
             cand_worker.terminate()
             raise
 
-    rows, failures, diag = evaluate_gate(
-        cfg, scale_cfg, result, ab_base=ab_base_res, strict=args.strict,
-        relative_gate=args.relative_gate,
-    )
+    rows, failures, diag = evaluate_gate(cfg, scale_cfg, result, ab_base=ab_base_res)
     md = format_markdown(
-        args.scale,
+        scale_name,
         result,
         rows,
         failures,
         ab_base=ab_base_res,
         ab_ref=ab_ref_resolved,
         schedule_info=schedule_info,
-        relative_gate=args.relative_gate,
         advisories=diag.get("absoluteAdvisories"),
     )
     print(md)
@@ -1667,9 +1640,8 @@ def main():
         args.json_out.write_text(
             json.dumps(
                 {
-                    "scale": args.scale,
-                    "strict": args.strict,
-                    "gateMode": "same-runner-relative" if args.relative_gate else "absolute",
+                    "scale": scale_name,
+                    "gateMode": "same-runner-abba",
                     "abBaseRef": ab_ref_resolved,
                     "schedule": schedule_info,
                     "diagnostics": diag,

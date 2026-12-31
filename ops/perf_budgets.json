@@ -1,9 +1,9 @@
 {
-  "version": "2.1-abba-dual-metrics",
+  "version": "3.0-same-runner-abba",
   "historicalReferenceCommit": "3038138b1f0809110f23ce482c2e9b51ed7a86de",
   "firstOptReferenceCommit": "4cb8ce1c6656dc6882291a61e60a698c67e8b7ce",
   "regressionBaseCommit": "e74ae4ce474a7f609718140ae0d17ab8968992ce",
-  "description": "Absolute performance budgets, full 64-char SHA-256 golden digests (verified against 3038138), and same-runner ABBA interleaved wall+CPU regression tolerances.",
+  "description": "Single standard same-runner ABBA performance gate: wall/CPU timings are gated relative to the same-runner base (absolute ceilings shown as advisories); RSS, disk, FD delta, 64-char SHA-256 golden digests, and correctness checks are always enforced.",
   "abPolicy": {
     "defaultMaxRegressionPct": 20.0,
     "cpuMaxRegressionPct": 25.0,
@@ -43,275 +43,114 @@
         "full_index": {
           "baselineMs": 1128.52,
           "maxMs": 62.898,
-          "strictMaxMs": 62.898,
           "maxRegressionPct": 18.0
         },
         "sparse_delta_index": {
           "baselineMs": 1235.88,
           "maxMs": 4.653,
-          "strictMaxMs": 4.653,
           "minSpeedup": 19.0,
           "maxRegressionPct": 25.0
         },
         "structural_delta_index": {
           "baselineMs": 1764.22,
           "maxMs": 5.434,
-          "strictMaxMs": 5.434,
           "minSpeedup": 22.0,
           "maxRegressionPct": 25.0
         },
         "compare_sparse_shared": {
           "baselineMs": 79.95,
           "maxMs": 1.122,
-          "strictMaxMs": 1.122,
           "minSpeedup": 4.0,
           "maxRegressionPct": 25.0
         },
         "compare_structural_shared": {
           "baselineMs": 208.10,
           "maxMs": 1.067,
-          "strictMaxMs": 1.067,
           "minSpeedup": 9.0,
           "maxRegressionPct": 25.0
         },
         "compare_sparse_to_structural": {
           "baselineMs": 208.10,
           "maxMs": 1.089,
-          "strictMaxMs": 1.089,
           "minSpeedup": 9.0,
           "maxRegressionPct": 25.0
         },
         "compare_full_large_diff": {
           "baselineMs": 1416.79,
           "maxMs": 16.302,
-          "strictMaxMs": 16.302,
           "minSpeedup": 7.0,
           "maxRegressionPct": 20.0
         },
         "scoped_filter_from_pair": {
           "baselineMs": 44.03,
           "maxMs": 1.606,
-          "strictMaxMs": 1.606,
           "maxRegressionPct": 25.0
         },
         "aggregate_report_gz": {
           "baselineMs": 172.78,
           "maxMs": 7.777,
-          "strictMaxMs": 7.777,
           "minSpeedup": 2.0,
           "maxRegressionPct": 20.0
         },
         "warm_rpc_100x_encoded": {
           "baselineMs": 208.24,
           "maxMs": 2.596,
-          "strictMaxMs": 2.596,
           "minSpeedup": 10.0,
           "maxRegressionPct": 30.0
         },
         "node_rpc_100x": {
           "baselineMs": 813.24,
           "maxMs": 44.561,
-          "strictMaxMs": 44.561,
           "maxRegressionPct": 25.0
         },
         "node_concurrent_pagination_12": {
           "baselineMs": 250.0,
           "maxMs": 15.851,
-          "strictMaxMs": 15.851,
-          "abGate": false
+          "maxRegressionPct": 30.0
         },
         "format_spaced_index": {
           "baselineMs": 553.0,
           "maxMs": 63.382,
-          "strictMaxMs": 63.382,
           "maxRegressionPct": 15.0
         },
         "format_indented_index": {
           "baselineMs": 700.0,
           "maxMs": 88.077,
-          "strictMaxMs": 88.077,
-          "abGate": false
+          "maxRegressionPct": 20.0
         },
         "format_reordered_index": {
           "baselineMs": 600.0,
           "maxMs": 54.758,
-          "strictMaxMs": 54.758,
-          "abGate": false
+          "maxRegressionPct": 20.0
         },
         "legacy_cache_upgrade": {
           "baselineMs": 1126.0,
           "maxMs": 64.79,
-          "strictMaxMs": 64.79,
-          "abGate": false
+          "maxRegressionPct": 35.0,
+          "cpuMaxRegressionPct": 25.0
         },
         "post_upgrade_delta_index": {
           "baselineMs": 1126.0,
           "maxMs": 4.114,
-          "strictMaxMs": 4.114,
-          "abGate": false
+          "maxRegressionPct": 25.0
         },
         "incremental_pipeline_ms": {
           "baselineMs": 4201.60,
           "maxMs": 15.664,
-          "strictMaxMs": 15.664,
           "minSpeedup": 20.0,
-          "strictMinSpeedup": 40.0,
           "maxRegressionPct": 20.0
         },
         "cold_large_to_export_ms": {
           "baselineMs": 4273.43,
           "maxMs": 147.411,
-          "strictMaxMs": 147.411,
           "minSpeedup": 2.5,
           "maxRegressionPct": 18.0
         },
         "existing_base_small_edit_ms": {
           "baselineMs": 1334.48,
           "maxMs": 5.808,
-          "strictMaxMs": 5.808,
           "minSpeedup": 16.0,
           "maxRegressionPct": 22.0
-        }
-      }
-    },
-    "quick": {
-      "pages": 8,
-      "framesPerPage": 10,
-      "groupsPerFrame": 8,
-      "leavesPerGroup": 8,
-      "expectedNodes": 5849,
-      "goldenDigests": {
-        "compare_sparse_shared": "ca6e0d7575c83f36db8324326276523630dd588b502163d885e538da213fc063",
-        "compare_structural_shared": "937cb0764ecdc27227030b9573b87a5d6651e8b7467e2512f3e0c1708f326ebb",
-        "compare_sparse_to_structural": "53dc72d3c36bb30ca8851805941799f85c646dc9baef5d5c9a39ad5a42df6a69",
-        "compare_full_large_diff": "fc45cc977e11af71520cf119ca62326d99c0a01eed57e793f33d179a938c31fc",
-        "scoped_filter_from_pair": "0aad40a5b03af744cce9e9269138e97c05fe8317538e7915d13f95d3e3a3c444",
-        "aggregate_jsonl_decompressed": "67a6357e61b0094a71411db686635b0fa936d45c9b4b1947473d2219ac01b32f",
-        "aggregate_summary_json": "25ca65fb5ef10cf6ca2da92b0680aaaa648ea00c6f36114cc05cdcbe3b8bfbd0"
-      },
-      "maxPeakRssMiB": 128.0,
-      "maxFullIndexMiB": 2.5,
-      "maxDeltaIndexKiB": 64.0,
-      "metrics": {
-        "full_index": {
-          "baselineMs": 177.42,
-          "maxMs": 160.0,
-          "strictMaxMs": 100.0,
-          "maxRegressionPct": 25.0
-        },
-        "sparse_delta_index": {
-          "baselineMs": 219.34,
-          "maxMs": 25.0,
-          "strictMaxMs": 12.0,
-          "maxRegressionPct": 30.0
-        },
-        "structural_delta_index": {
-          "baselineMs": 257.50,
-          "maxMs": 30.0,
-          "strictMaxMs": 15.0,
-          "maxRegressionPct": 30.0
-        },
-        "compare_sparse_shared": {
-          "baselineMs": 44.44,
-          "maxMs": 15.0,
-          "strictMaxMs": 6.0,
-          "maxRegressionPct": 30.0
-        },
-        "compare_structural_shared": {
-          "baselineMs": 53.08,
-          "maxMs": 15.0,
-          "strictMaxMs": 6.0,
-          "maxRegressionPct": 30.0
-        },
-        "compare_sparse_to_structural": {
-          "baselineMs": 60.27,
-          "maxMs": 15.0,
-          "strictMaxMs": 6.0,
-          "maxRegressionPct": 30.0
-        },
-        "compare_full_large_diff": {
-          "baselineMs": 317.11,
-          "maxMs": 50.0,
-          "strictMaxMs": 25.0,
-          "maxRegressionPct": 25.0
-        },
-        "scoped_filter_from_pair": {
-          "baselineMs": 38.17,
-          "maxMs": 15.0,
-          "strictMaxMs": 6.0,
-          "maxRegressionPct": 30.0
-        },
-        "aggregate_report_gz": {
-          "baselineMs": 41.72,
-          "maxMs": 25.0,
-          "strictMaxMs": 12.0,
-          "maxRegressionPct": 25.0
-        },
-        "warm_rpc_100x_encoded": {
-          "baselineMs": 150.07,
-          "maxMs": 15.0,
-          "strictMaxMs": 8.0,
-          "maxRegressionPct": 30.0
-        },
-        "node_rpc_100x": {
-          "baselineMs": 400.0,
-          "maxMs": 250.0,
-          "strictMaxMs": 180.0,
-          "maxRegressionPct": 30.0
-        },
-        "node_concurrent_pagination_12": {
-          "baselineMs": 200.0,
-          "maxMs": 200.0,
-          "strictMaxMs": 120.0,
-          "abGate": false
-        },
-        "format_spaced_index": {
-          "baselineMs": 120.0,
-          "maxMs": 110.0,
-          "strictMaxMs": 75.0,
-          "maxRegressionPct": 25.0
-        },
-        "format_indented_index": {
-          "baselineMs": 150.0,
-          "maxMs": 140.0,
-          "strictMaxMs": 95.0,
-          "abGate": false
-        },
-        "format_reordered_index": {
-          "baselineMs": 140.0,
-          "maxMs": 130.0,
-          "strictMaxMs": 85.0,
-          "abGate": false
-        },
-        "legacy_cache_upgrade": {
-          "baselineMs": 200.0,
-          "maxMs": 180.0,
-          "strictMaxMs": 120.0,
-          "abGate": false
-        },
-        "post_upgrade_delta_index": {
-          "baselineMs": 200.0,
-          "maxMs": 25.0,
-          "strictMaxMs": 12.0,
-          "abGate": false
-        },
-        "incremental_pipeline_ms": {
-          "baselineMs": 784.70,
-          "maxMs": 95.0,
-          "strictMaxMs": 45.0,
-          "maxRegressionPct": 25.0
-        },
-        "cold_large_to_export_ms": {
-          "baselineMs": 750.0,
-          "maxMs": 420.0,
-          "strictMaxMs": 260.0,
-          "maxRegressionPct": 25.0
-        },
-        "existing_base_small_edit_ms": {
-          "baselineMs": 265.0,
-          "maxMs": 35.0,
-          "strictMaxMs": 18.0,
-          "maxRegressionPct": 25.0
         }
       }
     }

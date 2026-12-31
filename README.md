@@ -120,7 +120,7 @@ For a repeatable CPU test, mount the immutable snapshot cache read-only at /cach
 
 ### Performance Gate
 
-Run `npm run test:perf` (or `python3 ops/perf_gate.py --scale standard --iterations 3`, add `--strict` for tight local budgets or `--scale quick` for fast smoke runs). The gate generates deterministic synthetic 54,611-node (~32 MiB) Figma snapshots without private fixtures, verifies `PRAGMA integrity_check` and bit-for-bit SHA-256 comparison digests, checks peak RSS, and fails non-zero if any stage regresses past the thresholds in `ops/perf_budgets.json`. GitHub Actions runs both unit tests and this performance gate via `.github/workflows/ci.yml`.
+Run `npm run test:perf` (or `python3 ops/perf_gate.py`, optionally passing `--ab-base <ref>` to override the default `HEAD~1` baseline). The single standard gate generates deterministic synthetic 54,611-node (~32 MiB) Figma snapshots without private fixtures, runs balanced ABBA interleaved rounds against the base commit on the same host, gates wall and CPU timings relative to that base (showing absolute ceilings in `ops/perf_budgets.json` as advisories, or enforcing them when a base median is unavailable), and always enforces peak RSS, disk footprint, FD delta, `PRAGMA integrity_check`, bit-for-bit SHA-256 comparison digests, concurrent pagination, format sensitivity, and legacy cache upgrade checks. GitHub Actions runs this gate via `.github/workflows/ci.yml`.
 
 ## Adaptive warming in 1.2.0
 
