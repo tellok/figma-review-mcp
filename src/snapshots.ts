@@ -26,6 +26,9 @@ const pair = {
   fileKey,
   fromVersion: version,
   toVersion: target,
+  jobId: z.string().regex(/^[0-9a-f]{64}$/).optional().describe(
+    "Keep the file, numeric versions, paths and scope fixed. Pass jobId on polls and pages. After a ready first page, positive offsets in page, compact or overview read that frozen result for up to 15 minutes without rechecking Figma access. To refresh or recover, restart at offset 0 without jobId.",
+  ),
   paths,
   nodeIds: nodeIds
     .optional()
@@ -46,11 +49,11 @@ const definitions: Record<string, [string, z.AnyZodObject]> = {
     z.object(snapshot),
   ],
   figma_compare_versions: [
-    "Compare by stable ID. Use overview for all groups, compact for a light list, detail with changeIds for specific rows, summary for totals or export for all rows. Page limit 1-50 (default 10). For current changes pass toVersion=latest. Pin returned resolvedToVersion for polling and pagination. A lookup error never returns cached data.",
+    "Compare by stable ID. Use overview for all groups, compact for a light list, detail with changeIds for specific rows, summary for totals or export for all rows. Page limit 1-50 (default 10). For current changes pass toVersion=latest. Pin returned resolvedToVersion and jobId for polling and pagination. A lookup error never returns cached data.",
     z.object(pair),
   ],
   figma_compare_result: [
-    "Reuse a comparison. Paginate overview or compact and pass exact changeIds to detail. view=summary counts all changes; export returns a private gzip JSONL ticket; page limit 1-50 (default 10). Pin numeric resolvedToVersion for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
+    "Reuse a comparison. Paginate overview or compact and pass exact changeIds to detail. view=summary counts all changes; export returns a private gzip JSONL ticket; page limit 1-50 (default 10). Pin numeric resolvedToVersion and jobId for polls and pages, preserving scope and paths. latest performs a new live check. Follow nextOffset until null.",
     z.object(pair),
   ],
   figma_read_nodes: [
@@ -112,6 +115,8 @@ export async function snapshotRequest(
       },
     );
     if (!response.ok) {
+      if (response.status === 401 || response.status === 403)
+        await activity({ fileKey: parsed.fileKey, accessDenied: response.status }, token);
       await response.body?.cancel();
       if (response.status === 429)
         await activity({ fileKey: parsed.fileKey, retryAfter: response.headers.get("retry-after") }, token);
@@ -187,7 +192,9 @@ export function rpc(
           "X-Figma-Token": token,
           "Content-Length": Buffer.byteLength(body),
         },
-        timeout: name === "activity" ? 500 : name.startsWith("design_") ? 25000 : 15000,
+        // The worker overlaps comparison probes. Each endpoint may use a
+        // second 15 s request for wide documents before accessing disk.
+        timeout: name === "activity" ? 500 : name.startsWith("design_") ? 25000 : 35000,
       },
       (res) => {
         const chunks: Buffer[] = [];

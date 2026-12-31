@@ -72,6 +72,8 @@ async function metadata(name: string, args: unknown, apiKey: string) {
     signal: AbortSignal.timeout(90000),
   });
   if (!res.ok) {
+    if (res.status === 401 || res.status === 403)
+      await activity({ fileKey, accessDenied: res.status }, apiKey);
     await res.body?.cancel();
     if (res.status === 429)
       await activity({ fileKey, retryAfter: res.headers.get("retry-after") }, apiKey);

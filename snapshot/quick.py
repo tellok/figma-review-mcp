@@ -135,7 +135,8 @@ def read(source, index, meta, args, total):
     offset, limit = args.get("offset", 0), args.get("limit", 10)
     result = {k: meta[k] for k in ("jobId", "coverage", "scope", "added", "removed", "modified")}
     result.update(state="ready", complete=True, cacheHit=True, view=view, totalChanges=total,
-                  snapshots=[{"version": s["version"]} for s in meta["snapshots"]],
+                  snapshots=[{k: s[k] for k in ("version", "lastModified", "geometry") if k in s}
+                             for s in meta["snapshots"]],
                   offset=offset, limit=limit, pageBudgetBytes=BUDGET)
     rows = []
     result["groups" if view == "overview" else "changes"] = rows

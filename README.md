@@ -55,7 +55,7 @@ After upgrading, refresh discovery and replace cached Skill URIs and file paths.
 
 Map the gateway tool directly to `get_figma_data(fileKey, nodeId?, depth?)`. It returns one MCP text item with metadata, nodes and globalVars. YAML is the default. Set OUTPUT_FORMAT=json for indented JSON. Node IDs accept URL hyphens and instance paths. Positive depth counts edges from the document or selected node. Failures set isError and start with "Error fetching file:".
 
-By default each design read checks access, version and lastModified through a shallow Figma request, including for pinned versions. Concurrent requests share probes and snapshot preparation. The worker isolates snapshots by credential, file, live or pinned mode, version, lastModified and geometry. A failed probe never falls back to an old snapshot. Live reads spending at least five seconds retrieving the design recheck the head before returning it.
+By default each design read checks access, version and lastModified through a shallow Figma request, including for pinned versions. Concurrent requests share probes and snapshot preparation. The worker isolates snapshots by credential, file, live or pinned mode, version, lastModified and geometry. A failed probe never falls back to an old snapshot. Live and pinned reads taking at least five seconds recheck their revision before returning the design.
 
 The adapter accepts two optional environment settings.
 
@@ -80,16 +80,22 @@ The extractor in src/compat is adapted from [Figma Context MCP v0.6.4](https://g
 
 ## Review
 
-Use decimal **strings** for versions. For current comparisons, use `toVersion: "latest"`. Every latest call checks the newest saved version before looking in cache. On lookup failure no stale result is returned. Pin the resulting resolvedToVersion when polling or paging. Use the same arguments for every page except offset. Stop only at nextOffset null. Snapshot jobs run asynchronously. Check state, complete and retryAfter.
+Use decimal **strings** for versions. For current comparisons, use `toVersion: "latest"`. At offset zero, each latest call checks the newest saved version before looking in cache. On lookup failure no stale result is returned. Pin the resulting resolvedToVersion when polling or paging. Use the same arguments for every page except offset. Stop only at nextOffset null. Snapshot jobs run asynchronously. Check state, complete and retryAfter.
 
 * `figma_compare_versions` and `figma_compare_result` track stable IDs across saved versions. Omit nodeIds for a full comparison. Use prepare_snapshot, get_snapshot_info, read_nodes and download_snapshot with the figma_ prefix for individual snapshots.
-* Use `view="summary"` for totals over all changes. Poll while queued or summarizing. This derives a report from the existing result database, including results created before 1.1.0.
+* Use `view="summary"` for totals over all changes. Poll while queued or summarizing. This derives a report from the verified comparison database.
 * Use `view="export"` for the full ordered JSON Lines stream. On a trusted workstation with Python 3.11+ and SSH, run `python3 ops/export.py openwrt SHA256 changes.jsonl.gz` with the returned digest. Enter the private ticket at the hidden prompt within 15 minutes. The file contains private design metadata. Keep it outside Git. The worker streams a single verified download without paging through the model.
 * Use `view="page"` for detail. Default 10 items, maximum 50, about 48 KB per response. `complete` describes the computation. Check `returned`, `total`, `truncated`, `hasMore` and `nextOffset` for response coverage.
 
+Each new comparison, offset-zero poll and snapshot lookup verifies each requested version and its exact `lastModified` with Figma. A newer save under the same ID invalidates the affected side and dependent results for new comparisons. On `not_found`, submit the comparison or prepare the snapshot again. Tickets already issued continue to address the original bytes until expiry or worker restart.
+
+Keep the file, credential, numeric versions, paths and scope fixed. Pass the returned `jobId` on polls, view changes and all subsequent pages. Start each view at offset 0. Once the first page is ready, both tools serve positive offsets in `page`, `compact` and `overview` from that exact result, even if a later save has already produced a new comparison. These pages make no Figma requests and do not recheck upstream access. Access can therefore persist for up to 15 minutes after the verified first page unless the worker learns of a denial sooner. Reading more pages never extends the window.
+
+To check current permissions and revisions, start at offset 0 without `jobId`. Worker restart, expiry or eviction can also require this step. If you receive `comparison_revision_mismatch` or `pin_job_id_for_pagination`, discard the partial review and restart at offset 0 without `jobId`. Use the newly returned ID thereafter. Numeric pagination without a job ID remains available for unambiguous version pairs.
+
 ### Quick review of large comparisons
 
-Both comparison tools support the following views. The original page, summary and export views are unchanged. Start with `figma_compare_versions`, then use `figma_compare_result` for the same comparison. Preserve fileKey, numeric versions, paths and nodeIds. The first overview, grouped compact or detail request builds a small local SQLite index from the comparison, including for previously cached pairs. Poll the same view through `queued` and `indexing_changes` until ready. Ungrouped compact reads directly from the existing result without waiting for this index.
+Both comparison tools support the following views. Start with `figma_compare_versions`, then use `figma_compare_result` for the same comparison. Preserve fileKey, numeric versions, paths and nodeIds. The first overview, grouped compact or detail request builds a small local SQLite index from the comparison, including for previously cached pairs. Poll the same view through `queued` and `indexing_changes` until ready. Ungrouped compact reads directly from the existing result without waiting for this index.
 
 Example arguments for a synthetic comparison follow. Use a real file key and version pair when calling the tools.
 

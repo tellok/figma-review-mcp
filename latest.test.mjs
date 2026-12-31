@@ -32,7 +32,12 @@ test('resolve latest before every lookup and pin pages', async t=>{
     assert.equal((await call('latest',0,'figma_compare_result')).resolvedToVersion,'3');
     for(let i=0;i<4;i++)assert.equal((await call()).error,'latest_lookup_failed');
     assert.equal((await call('latest',2)).state,'error');
-    assert.deepEqual(signals,[{fileKey:'abc',retryAfter:'600'}]);
+    for (const status of [401,403]) {
+        responses.push(new Response('',{status}));
+        assert.equal((await call()).status,status);
+    }
+    assert.deepEqual(signals,[{fileKey:'abc',retryAfter:'600'},
+        {fileKey:'abc',accessDenied:401},{fileKey:'abc',accessDenied:403}]);
     assert.deepEqual(reads,['2','3','3']);
     assert.equal((await call('2',2,'figma_compare_result')).snapshots[1].version,'2');
 });
@@ -51,6 +56,8 @@ test('version diff contract has bounded pages and an export mode', async () => {
     assert.deepEqual(names.sort(),['figma_compare_result','figma_compare_versions','figma_download_snapshot','figma_get_snapshot_info','figma_prepare_snapshot','figma_read_nodes']);
     for (const {name,inputSchema} of snapshotTools.filter(t=>t.name.startsWith('figma_compare_'))) {
         assert.equal(inputSchema.properties.limit.maximum,50,name);
+        assert.equal(inputSchema.properties.jobId.pattern,'^[0-9a-f]{64}$');
+        assert.ok(!inputSchema.required.includes('jobId'));
         assert.deepEqual(inputSchema.properties.view.enum,['page','summary','export','overview','compact','detail']);
     }
 });
@@ -254,7 +261,7 @@ test('design reads bound retries and return structured pending and transient sta
     assert.equal(calls.length,1);
 });
 
-test('a long live read revalidates a same-version edit before returning data', async t=>{
+for(const latest of [true,false]) test(`a long ${latest?'live':'pinned'} read revalidates a same-version edit before returning data`, async t=>{
     const dir=mkdtempSync(tmpdir()+'/slow-');
     const env={...process.env};
     const now=Date.now;
@@ -267,7 +274,7 @@ test('a long live read revalidates a same-version edit before returning data', a
         let body='';
         for await(const chunk of req) body+=chunk;
         const {name,args}=JSON.parse(body);
-        const common={state:'ready',latest:true,version:'42',paths:false};
+        const common={state:'ready',latest,version:'42',paths:false};
         if(name==='design_head'){
             probes++;
             if(probes>1) assert.equal(args.maxAgeMs,0);
@@ -279,7 +286,7 @@ test('a long live read revalidates a same-version edit before returning data', a
     });
     t.after(()=>{Date.now=now;process.env=env;server.close();rmSync(dir,{recursive:true,force:true});});
     await new Promise(resolve=>server.listen(process.env.SNAPSHOT_SOCKET,resolve));
-    const result=await getData({fileKey:'demo'},'x','figma_get_file');
+    const result=await getData({fileKey:'demo',version:latest?undefined:'42'},'x','figma_get_file');
     assert.equal(JSON.parse(result.content[0].text).lastModified,current);
     assert.equal(reads,2);
 });
@@ -300,13 +307,13 @@ test('quick comparison views preserve scope and forward exact change IDs separat
     const args={fileKey:'demo',fromVersion:'1',toVersion:'2',nodeIds:['1:3'],paths:true};
     for(const name of ['figma_compare_versions','figma_compare_result']) {
         for(const more of [{view:'overview',groupBy:'page',limit:50},
-            {view:'compact',groupBy:'module',offset:20},{view:'detail',changeIds:['2:5']}]) {
+            {view:'compact',groupBy:'module',offset:20,jobId:'a'.repeat(64)},{view:'detail',changeIds:['2:5']}]) {
             const query={...args,...more};
             await snapshotRequest(name,query,'fixture');
             assert.deepEqual(calls.at(-1),{name,args:query});
         }
         for(const more of [{view:'detail'},{view:'detail',changeIds:[]},
-            {view:'overview',changeIds:['2:5']},{view:'page',groupBy:'frame'}])
+            {view:'overview',changeIds:['2:5']},{view:'page',groupBy:'frame'},{jobId:'invalid'}])
             await assert.rejects(snapshotRequest(name,{...args,...more},'fixture'));
         const moving=await snapshotRequest(name,{...args,toVersion:'latest',view:'compact',offset:1},'fixture');
         assert.equal(moving.error,'pin_resolved_version_for_pagination');

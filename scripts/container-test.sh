@@ -29,7 +29,32 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
   "${run[@]}" --rm -i --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -e FIGMA_API_KEY=fixture "$image" |
   jq -se 'length==1 and (.[0].result.tools | length==13 and any(.[]; .name=="get_figma_data") and any(.[]; .name=="figma_get_skill_guide"))'
 
-cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" -e MCP_TRANSPORT=http "$image")
+# Supply only the shallow upstream replies in this offline HTTP fixture. The
+# image, worker environment and earlier unmodified-image checks stay intact.
+purelib=$("${run[@]}" --rm "$image" python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+cat > "$tmp/sitecustomize.py" <<'PY'
+import io, json, urllib.parse, urllib.request
+
+def shallow(self, req, *args, **kwargs):
+    url = urllib.parse.urlsplit(req.full_url)
+    params = urllib.parse.parse_qs(url.query, strict_parsing=True, keep_blank_values=True)
+    version = params.get("version", [""])[0]
+    allowed = (req.get_method() == "GET" and req.get_header("X-figma-token") == "fixture"
+               and req.get_header("Cache-control") == "no-cache"
+               and (url.scheme, url.netloc, url.path, url.fragment) ==
+                   ("https", "api.figma.com", "/v1/files/demo", "")
+               and version in ("1", "2") and params == {"depth": ["1"], "version": [version]})
+    with open("/tmp/probes", "a") as log:
+        print(version if allowed else "unexpected", file=log)
+    if not allowed:
+        raise AssertionError("unexpected upstream request")
+    return io.BytesIO(json.dumps(dict(version=version, lastModified="2026-01-01T00:00:00Z")).encode())
+
+urllib.request.OpenerDirector.open = shallow
+PY
+chmod 444 "$tmp/sitecustomize.py"
+cid=$("${run[@]}" -d -v /cache -v "$tmp/keys:/run/figma:ro" \
+    -v "$tmp/sitecustomize.py:$purelib/sitecustomize.py:ro" -e MCP_TRANSPORT=http "$image")
 probe() {
   docker exec -i "$cid" python - "$1" <<'PY'
 import hashlib, http.client, json, os, stat, sys, time
@@ -101,21 +126,26 @@ if sys.argv[1] == "first":
     for version in ("1", "2"):
         path = root / version
         path.mkdir()
-        raw = engine.encode(dict(version=version, document=dict(id="0:0", name="D", type="DOCUMENT",
+        raw = engine.encode(dict(version=version, lastModified="2026-01-01T00:00:00Z",
+            document=dict(id="0:0", name="D", type="DOCUMENT",
             children=[dict(id="1:1", type="TEXT", name="T", characters=version)])))
         (path/"file.json").write_bytes(raw)
         info = engine.build_index(path,version)
+        info.update(geometry=False, bytes=len(raw), sha256=engine.digest(raw))
         (path/"info.json").write_bytes(engine.encode(info))
     assert (root/"2"/"delta.db").exists()
     engine._figscan.close()
 
 args = dict(fileKey="demo", fromVersion="1", toVersion="2",view="compact")
 name = "figma_compare_versions" if sys.argv[1] == "first" else "figma_compare_result"
-for _ in range(100):
+for attempt in range(1, 101):
     result = rpc("/mcp", "tools/call", dict(name=name, arguments=args))
     item = json.loads(result["content"][0]["text"])
     if item["state"] == "ready":
         assert item["total"] == 1 and item["changes"][0]["id"] == "1:1"
+        assert [s["lastModified"] for s in item["snapshots"]] == ["2026-01-01T00:00:00Z"] * 2
+        probes = Path("/tmp/probes").read_text().splitlines()
+        assert sorted(probes) == sorted(["1", "2"] * attempt), probes
         break
     assert item["state"] in ("queued","comparing")
     time.sleep(.1)
@@ -145,7 +175,10 @@ docker logs "$cid" 2>&1 | grep 'Snapshot worker exited unexpectedly.*SIGKILL'
 if [[ $arch == amd64 ]]; then
   cp snapshot/test_engine.py "$tmp/test_engine.py"
   chmod 444 "$tmp/test_engine.py"
-  "${run[@]}" --rm --init --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 -v "$tmp/test_engine.py:/app/test_engine.py:ro" "$image" \
+  # The scanner requires 3 GiB free before a download. Docker's default tmpfs
+  # size depends on the host. Give only the test fixtures a 4 GiB ceiling.
+  "${run[@]}" --rm --init --tmpfs /cache:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=4g \
+    -e TMPDIR=/cache -v "$tmp/test_engine.py:/app/test_engine.py:ro" "$image" \
     python -m unittest -v test_engine 2>&1 | tee "$tmp/tests.log"
   grep -Eq '^Ran [1-9][0-9]* tests' "$tmp/tests.log"
   grep -Fx OK "$tmp/tests.log"

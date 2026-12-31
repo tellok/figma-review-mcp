@@ -165,7 +165,7 @@ async function read(tool: string, args: DesignArgs, token: string, budget: ReadB
       throw new ReadError("Snapshot mismatch");
     // A long download may have started before the most recent edit.
     let validation = head;
-    if (latest && Date.now() - started >= 5000) {
+    if (Date.now() - started >= 5000) {
       validation = await probe(0);
       check(validation);
       if (validation.latest !== latest || validation.paths !== paths ||
